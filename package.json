@@ -3,23 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "MIC STORM 2027 - Official Hackathon Registration Platform (MIC College of Technology x DEVNOVATE)",
+  "description": "MIC STORM 2027 - Official Hackathon Registration Platform (React/Vite + Python Flask + MongoDB Atlas)",
   "workspaces": [
-    "client",
-    "server"
+    "client"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "dev": "concurrently -k -n API,WEB -c yellow,cyan \"npm --workspace server run dev\" \"npm --workspace client run dev\"",
+    "dev": "concurrently -k -n API,WEB -c yellow,cyan \"python -m backend.run\" \"npm --workspace client run dev\"",
     "dev:client": "npm --workspace client run dev",
-    "dev:server": "npm --workspace server run dev",
+    "dev:server": "python -m backend.run",
     "build": "npm --workspace client run build",
     "build:clean": "npm install --include=dev && npm --workspace client run build",
-    "start": "npm --workspace server run start",
-    "seed:admin": "npm --workspace server run seed:admin",
-    "test": "npm --workspace server run test"
+    "start": "python -m backend.run",
+    "seed:admin": "python -m backend.seed_admin",
+    "test": "python -m unittest backend.tests.test_api -v"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

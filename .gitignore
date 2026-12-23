@@ -1,7 +1,14 @@
-# Dependencies
+# Node / Frontend Dependencies
 node_modules/
 client/node_modules/
-server/node_modules/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
 
 # Build outputs
 dist/
@@ -14,8 +21,7 @@ client/dist/
 .env.*.local
 client/.env
 client/.env.local
-server/.env
-server/.env.local
+backend/.env
 
 # Logs & OS
 *.log
@@ -25,4 +31,3 @@ Thumbs.db
 
 # Local uploads (not used in production)
 uploads/
-server/uploads/
