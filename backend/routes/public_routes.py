@@ -92,6 +92,13 @@ def health():
                 ),
                 "databaseFallback": env["allow_db_screenshot_fallback"],
             },
+            "auth": {
+                "adminConfigured": bool(
+                    env["admin_default_email"]
+                    and (env["admin_password_hash"] or env["admin_default_password"])
+                ),
+                "jwtConfigured": bool(env["jwt_secret"]),
+            },
             "timestamp": utc_now_iso(),
         }
     )

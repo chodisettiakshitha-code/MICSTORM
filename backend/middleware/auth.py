@@ -47,14 +47,36 @@ def require_admin_auth(fn):
             return jsonify({"success": False, "message": str(cfg_err)}), 503
 
         admin_id = str(payload.get("sub") or "").strip()
+        token_email = str(payload.get("email") or "").strip().lower()
         if not admin_id:
             return jsonify({"success": False, "message": "Invalid admin token subject."}), 401
+
+        allowed_email = get_env()["admin_default_email"]
+        # Enforce single authorized admin email immediately when configured
+        if allowed_email and not safe_compare(token_email, allowed_email):
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "message": "This account is not authorized to access the Admin Dashboard.",
+                    }
+                ),
+                403,
+            )
 
         db = get_db()
         admin = db.fetch_one(
             "SELECT id, name, email, role, is_active FROM admin_users WHERE id = ?",
             (admin_id,),
         )
+        # Serverless cold-start safety: if a fresh container seeded the same authorized email with a new ID,
+        # resolve by email (only when strictly matching ADMIN_EMAIL / ADMIN_DEFAULT_EMAIL!)
+        if not admin and allowed_email and safe_compare(token_email, allowed_email):
+            admin = db.fetch_one(
+                "SELECT id, name, email, role, is_active FROM admin_users WHERE LOWER(email) = ?",
+                (allowed_email,),
+            )
+
         if not admin or not admin.get("is_active"):
             return (
                 jsonify(
@@ -66,8 +88,6 @@ def require_admin_auth(fn):
                 401,
             )
 
-        # Enforce single authorized admin email when ADMIN_DEFAULT_EMAIL is configured
-        allowed_email = get_env()["admin_default_email"]
         if allowed_email and not safe_compare(str(admin["email"]).lower(), allowed_email):
             return (
                 jsonify(

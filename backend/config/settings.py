@@ -105,8 +105,15 @@ def get_env() -> dict:
         "jwt_secret": jwt_secret,
         "qr_token_secret": qr_secret,
         "admin_default_name": os.getenv("ADMIN_DEFAULT_NAME", "MIC STORM Super Admin").strip(),
-        "admin_default_email": os.getenv("ADMIN_DEFAULT_EMAIL", "").strip().lower(),
-        "admin_default_password": os.getenv("ADMIN_DEFAULT_PASSWORD", ""),
+        # Support BOTH ADMIN_EMAIL / ADMIN_PASSWORD (Vercel) and ADMIN_DEFAULT_EMAIL / ADMIN_DEFAULT_PASSWORD
+        "admin_default_email": (
+            os.getenv("ADMIN_EMAIL", "").strip()
+            or os.getenv("ADMIN_DEFAULT_EMAIL", "").strip()
+        ).lower(),
+        "admin_default_password": (
+            os.getenv("ADMIN_PASSWORD", "")
+            or os.getenv("ADMIN_DEFAULT_PASSWORD", "")
+        ),
         "admin_password_hash": os.getenv("ADMIN_PASSWORD_HASH", "").strip(),
         "admin_setup_key": os.getenv("ADMIN_SETUP_KEY", "").strip(),
         "organizer_notification_email": (

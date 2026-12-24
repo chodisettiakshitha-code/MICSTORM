@@ -1,3 +1,4 @@
+import logging
 from flask import Blueprint, g, jsonify, make_response, request
 
 from backend.config.database import get_db
@@ -8,6 +9,7 @@ from backend.utils.rate_limit import rate_limit
 from backend.utils.security import hash_password, safe_compare, sign_admin_token, verify_password
 from backend.utils.validation import EMAIL_RX
 
+logger = logging.getLogger("micstorm.auth")
 admin_auth_bp = Blueprint("admin_auth", __name__, url_prefix="/api/admin")
 
 
@@ -18,10 +20,64 @@ def _set_auth_cookie(resp, token: str) -> None:
         token,
         httponly=True,
         secure=is_prod,
-        samesite="Strict" if is_prod else "Lax",
+        samesite="Lax",
         max_age=12 * 60 * 60,
         path="/",
     )
+
+
+def _sync_env_admin(db, env: dict) -> dict | None:
+    """Ensure the single authorized admin from Vercel env vars exists in DB with a bcrypt hash."""
+    email = env["admin_default_email"]
+    if not email:
+        return None
+
+    db.execute("UPDATE admin_users SET is_active = 0 WHERE LOWER(email) != ?", (email,))
+    admin = db.fetch_one("SELECT * FROM admin_users WHERE LOWER(email) = ?", (email,))
+
+    pw_hash_env = env["admin_password_hash"]
+    pw_plain = env["admin_default_password"]
+    now = utc_now_iso()
+
+    if pw_hash_env and pw_hash_env.startswith(("$2a$", "$2b$", "$2y$")):
+        if not admin:
+            aid = new_id()
+            db.execute(
+                """
+                INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+                """,
+                (aid, env["admin_default_name"], email, pw_hash_env, now, now),
+            )
+            admin = db.fetch_one("SELECT * FROM admin_users WHERE id = ?", (aid,))
+        elif admin.get("password_hash") != pw_hash_env or not admin.get("is_active"):
+            db.execute(
+                "UPDATE admin_users SET password_hash = ?, is_active = 1, role = 'super_admin', updated_at = ? WHERE id = ?",
+                (pw_hash_env, now, admin["id"]),
+            )
+            admin = db.fetch_one("SELECT * FROM admin_users WHERE id = ?", (admin["id"],))
+        return admin
+
+    if pw_plain and len(pw_plain) >= 6:
+        if not admin:
+            aid = new_id()
+            db.execute(
+                """
+                INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+                """,
+                (aid, env["admin_default_name"], email, hash_password(pw_plain), now, now),
+            )
+            admin = db.fetch_one("SELECT * FROM admin_users WHERE id = ?", (aid,))
+        elif not verify_password(pw_plain, admin.get("password_hash", "")) or not admin.get("is_active"):
+            db.execute(
+                "UPDATE admin_users SET password_hash = ?, is_active = 1, role = 'super_admin', updated_at = ? WHERE id = ?",
+                (hash_password(pw_plain), now, admin["id"]),
+            )
+            admin = db.fetch_one("SELECT * FROM admin_users WHERE id = ?", (admin["id"],))
+        return admin
+
+    return admin
 
 
 @admin_auth_bp.post("/login")
@@ -40,12 +96,32 @@ def login():
         return jsonify({"success": False, "message": "Valid email and password are required."}), 400
 
     env = get_env()
+    if not env["jwt_secret"]:
+        logger.error("Admin login failed: JWT_SECRET environment variable is missing in production.")
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "code": "JWT_SECRET_MISSING",
+                    "message": "Server authentication secret (JWT_SECRET) is not configured in Vercel Environment Variables.",
+                }
+            ),
+            503,
+        )
+
+    if not env["admin_default_email"]:
+        logger.warning("Admin login attempted but ADMIN_EMAIL / ADMIN_DEFAULT_EMAIL is not configured.")
+
     # Enforce single authorized admin account (generic 401 prevents account enumeration)
     if env["admin_default_email"] and not safe_compare(email, env["admin_default_email"]):
+        logger.warning("Blocked unauthorized admin login attempt for email '%s'.", email)
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 
     db = get_db()
-    admin = db.fetch_one("SELECT * FROM admin_users WHERE LOWER(email) = ?", (email,))
+    admin = _sync_env_admin(db, env) if env["admin_default_email"] else db.fetch_one(
+        "SELECT * FROM admin_users WHERE LOWER(email) = ?", (email,)
+    )
+
     if not admin or not admin.get("is_active"):
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 
@@ -58,7 +134,23 @@ def login():
         (now, now, admin["id"]),
     )
 
-    token = sign_admin_token({"_id": admin["id"], "email": admin["email"], "role": admin["role"], "name": admin["name"]})
+    try:
+        token = sign_admin_token(
+            {"_id": admin["id"], "email": admin["email"], "role": admin["role"], "name": admin["name"]}
+        )
+    except RuntimeError as jwt_err:
+        logger.error("JWT signing error: %s", jwt_err)
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "code": "AUTH_CONFIG_ERROR",
+                    "message": str(jwt_err),
+                }
+            ),
+            503,
+        )
+
     resp = make_response(
         jsonify(
             {
@@ -87,7 +179,7 @@ def logout():
         "",
         httponly=True,
         secure=is_prod,
-        samesite="Strict" if is_prod else "Lax",
+        samesite="Lax",
         max_age=0,
         path="/",
     )

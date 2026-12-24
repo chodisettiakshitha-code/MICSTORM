@@ -542,6 +542,72 @@ class FlaskSqliteEndToEndTests(unittest.TestCase):
             )
             self.assertEqual(r_bad_pw.status_code, 401)
 
+    def test_vercel_admin_email_password_and_missing_jwt_secret(self):
+        # 1. ADMIN_EMAIL + ADMIN_PASSWORD (Vercel naming) works seamlessly on a fresh container!
+        with patch.dict(
+            os.environ,
+            {
+                "ADMIN_DEFAULT_EMAIL": "",
+                "ADMIN_DEFAULT_PASSWORD": "",
+                "ADMIN_PASSWORD_HASH": "",
+                "ADMIN_EMAIL": "chodisettiakshitha@gmail.com",
+                "ADMIN_PASSWORD": "VercelProdPassword@2027",
+                "JWT_SECRET": "a" * 48,
+                "VERCEL": "1",
+            },
+        ):
+            env = get_env()
+            self.assertEqual(env["admin_default_email"], "chodisettiakshitha@gmail.com")
+            self.assertEqual(env["admin_default_password"], "VercelProdPassword@2027")
+
+            r_ok = self.client.post(
+                "/api/admin/login",
+                json={"email": "chodisettiakshitha@gmail.com", "password": "VercelProdPassword@2027"},
+            )
+            self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
+            body = r_ok.get_json()
+            self.assertTrue(body["success"])
+            self.assertIn("token", body)
+            # Never expose password or hash in API response
+            self.assertNotIn("password", json.dumps(body).lower())
+            self.assertNotIn("password_hash", json.dumps(body).lower())
+
+            # Health endpoint reports auth flags cleanly without leaking secrets
+            health = self.client.get("/api/health").get_json()
+            self.assertTrue(health["auth"]["adminConfigured"])
+            self.assertTrue(health["auth"]["jwtConfigured"])
+            self.assertNotIn("a" * 48, json.dumps(health))
+
+            # Wrong email blocked
+            r_wrong = self.client.post(
+                "/api/admin/login",
+                json={"email": "someoneelse@gmail.com", "password": "VercelProdPassword@2027"},
+            )
+            self.assertEqual(r_wrong.status_code, 401)
+
+        # 2. Missing JWT_SECRET in production returns clear 503 (never opaque 500!)
+        import backend.config.settings as settings_mod
+        orig_prod = settings_mod.IS_PRODUCTION
+        try:
+            settings_mod.IS_PRODUCTION = True
+            with patch.dict(
+                os.environ,
+                {
+                    "ADMIN_EMAIL": "chodisettiakshitha@gmail.com",
+                    "ADMIN_PASSWORD": "VercelProdPassword@2027",
+                    "JWT_SECRET": "",
+                    "VERCEL": "1",
+                },
+            ):
+                r_no_jwt = self.client.post(
+                    "/api/admin/login",
+                    json={"email": "chodisettiakshitha@gmail.com", "password": "VercelProdPassword@2027"},
+                )
+                self.assertEqual(r_no_jwt.status_code, 503)
+                self.assertEqual(r_no_jwt.get_json()["code"], "JWT_SECRET_MISSING")
+        finally:
+            settings_mod.IS_PRODUCTION = orig_prod
+
 
 if __name__ == "__main__":
     unittest.main()
