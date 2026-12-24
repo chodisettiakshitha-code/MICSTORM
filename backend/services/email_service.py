@@ -6,10 +6,10 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 import requests
-from pymongo.database import Database
 
+from backend.config.database import DatabaseClient
 from backend.config.settings import EVENT_CONSTANTS, get_env
-from backend.models.collections import utc_now
+from backend.models.helpers import new_id, utc_now, utc_now_iso
 from backend.utils.security import escape_html
 
 logger = logging.getLogger("micstorm.email")
@@ -28,8 +28,16 @@ def _active_provider(env: dict) -> str:
     return "unconfigured"
 
 
-def _fmt_ist(dt: datetime | None) -> str:
-    if not isinstance(dt, datetime):
+def _fmt_ist(val) -> str:
+    dt = None
+    if isinstance(val, datetime):
+        dt = val
+    elif isinstance(val, str) and val:
+        try:
+            dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        except ValueError:
+            dt = None
+    if dt is None:
         dt = utc_now()
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
@@ -37,7 +45,7 @@ def _fmt_ist(dt: datetime | None) -> str:
 
 
 def _organizer_html(reg: dict) -> str:
-    leader = reg.get("teamLeader", {})
+    leader = reg.get("teamLeader") or {}
     second = reg.get("secondMember")
     if reg.get("hasSecondMember") and second:
         second_html = f"""
@@ -83,7 +91,7 @@ def _organizer_html(reg: dict) -> str:
 
 
 def _leader_html(reg: dict, verify_url: str) -> str:
-    leader = reg.get("teamLeader", {})
+    leader = reg.get("teamLeader") or {}
     second = reg.get("secondMember")
     members = (
         f"{escape_html(leader.get('fullName'))} & {escape_html(second.get('fullName'))}"
@@ -125,7 +133,7 @@ def _leader_html(reg: dict, verify_url: str) -> str:
 
 
 def _plain_text(reg: dict, is_organizer: bool) -> str:
-    leader = reg.get("teamLeader", {})
+    leader = reg.get("teamLeader") or {}
     second = reg.get("secondMember")
     lines = [
         f"{EVENT_CONSTANTS['EVENT_NAME']} — {EVENT_CONSTANTS['MAIN_TAGLINE']}",
@@ -190,7 +198,7 @@ def _send_via_provider(provider: str, env: dict, to: str, subject: str, html: st
 
 
 def _send_with_retry(
-    db: Database,
+    db: DatabaseClient,
     registration: dict,
     recipient_type: str,
     to: str,
@@ -201,69 +209,76 @@ def _send_with_retry(
     max_attempts: int = 2,
 ) -> dict:
     provider = _active_provider(env)
-    now = utc_now()
-    log_doc = {
-        "registration": registration["_id"],
-        "registrationId": registration["registrationId"],
-        "recipientType": recipient_type,
-        "to": to.lower(),
-        "subject": subject,
-        "provider": provider,
-        "status": "Skipped" if provider == "unconfigured" else "Pending",
-        "attempts": 0,
-        "messageId": "",
-        "lastError": (
-            "Email service credentials (SMTP_* or RESEND_API_KEY) are not configured on the server."
-            if provider == "unconfigured"
-            else ""
+    now = utc_now_iso()
+    log_id = new_id()
+    status = "Skipped" if provider == "unconfigured" else "Pending"
+    initial_err = (
+        "Email service credentials (SMTP_* or RESEND_API_KEY) are not configured on the server."
+        if provider == "unconfigured"
+        else ""
+    )
+
+    db.execute(
+        """
+        INSERT INTO email_notifications
+        (id, registration_pk, registration_id, recipient_type, recipient_email, subject, provider,
+         status, attempts, message_id, last_error, sent_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            registration["id"],
+            registration["registrationId"],
+            recipient_type,
+            to.lower(),
+            subject,
+            provider,
+            status,
+            0,
+            "",
+            initial_err,
+            None,
+            now,
+            now,
         ),
-        "sentAt": None,
-        "createdAt": now,
-        "updatedAt": now,
-    }
-    inserted = db["email_notifications"].insert_one(log_doc)
-    log_id = inserted.inserted_id
+    )
 
     if provider == "unconfigured":
-        return {"status": "Skipped", "error": log_doc["lastError"], "logId": str(log_id)}
+        return {"status": "Skipped", "error": initial_err, "logId": log_id}
 
     last_err = ""
     for attempt in range(1, max_attempts + 1):
         try:
             msg_id = _send_via_provider(provider, env, to, subject, html, text)
-            db["email_notifications"].update_one(
-                {"_id": log_id},
-                {
-                    "$set": {
-                        "status": "Sent",
-                        "attempts": attempt,
-                        "messageId": msg_id,
-                        "sentAt": utc_now(),
-                        "lastError": "",
-                        "updatedAt": utc_now(),
-                    }
-                },
+            sent_at = utc_now_iso()
+            db.execute(
+                """
+                UPDATE email_notifications
+                SET status = ?, attempts = ?, message_id = ?, sent_at = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                ("Sent", attempt, msg_id, sent_at, "", sent_at, log_id),
             )
-            return {"status": "Sent", "messageId": msg_id, "logId": str(log_id)}
+            return {"status": "Sent", "messageId": msg_id, "logId": log_id}
         except Exception as err:
             last_err = str(err)[:500]
             logger.warning("Email send attempt %d failed (%s): %s", attempt, to, last_err)
-            db["email_notifications"].update_one(
-                {"_id": log_id},
-                {"$set": {"attempts": attempt, "lastError": last_err, "updatedAt": utc_now()}},
+            db.execute(
+                "UPDATE email_notifications SET attempts = ?, last_error = ?, updated_at = ? WHERE id = ?",
+                (attempt, last_err, utc_now_iso(), log_id),
             )
             if attempt < max_attempts:
                 time.sleep(0.4 * attempt)
 
-    db["email_notifications"].update_one(
-        {"_id": log_id},
-        {"$set": {"status": "Failed", "lastError": last_err, "updatedAt": utc_now()}},
+    db.execute(
+        "UPDATE email_notifications SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        ("Failed", last_err, utc_now_iso(), log_id),
     )
-    return {"status": "Failed", "error": last_err, "logId": str(log_id)}
+    return {"status": "Failed", "error": last_err, "logId": log_id}
 
 
 def send_registration_emails(
-    db: Database,
+    db: DatabaseClient,
     registration: dict,
     verify_url: str = "",
     organizer_email_override: str = "",
@@ -297,26 +312,31 @@ def send_registration_emails(
         env=env,
     )
 
-    now = utc_now()
-    db["registrations"].update_one(
-        {"_id": registration["_id"]},
-        {
-            "$set": {
-                "emailDeliveryStatus.organizer.status": org_result["status"],
-                "emailDeliveryStatus.organizer.sentAt": now if org_result["status"] == "Sent" else None,
-                "emailDeliveryStatus.organizer.lastError": org_result.get("error", ""),
-                "emailDeliveryStatus.leader.status": leader_result["status"],
-                "emailDeliveryStatus.leader.sentAt": now if leader_result["status"] == "Sent" else None,
-                "emailDeliveryStatus.leader.lastError": leader_result.get("error", ""),
-                "updatedAt": now,
-            }
-        },
+    now = utc_now_iso()
+    db.execute(
+        """
+        UPDATE registrations
+        SET email_org_status = ?, email_org_sent_at = ?, email_org_last_error = ?,
+            email_leader_status = ?, email_leader_sent_at = ?, email_leader_last_error = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            org_result["status"],
+            now if org_result["status"] == "Sent" else None,
+            org_result.get("error", ""),
+            leader_result["status"],
+            now if leader_result["status"] == "Sent" else None,
+            leader_result.get("error", ""),
+            now,
+            registration["id"],
+        ),
     )
     return {"organizer": org_result, "leader": leader_result}
 
 
 def send_payment_status_update_email(
-    db: Database, registration: dict, new_status: str, reason: str = ""
+    db: DatabaseClient, registration: dict, new_status: str, reason: str = ""
 ) -> dict:
     env = get_env()
     color = "#22c55e" if new_status == "Verified" else "#ef4444"

@@ -1,18 +1,14 @@
 from backend.app import app
-from backend.config.database import DatabaseError, get_db
+from backend.config.database import get_db_status
 from backend.config.settings import EVENT_CONSTANTS, get_env
 
 
 def main() -> None:
     env = get_env()
-    if env["mongodb_uri"]:
-        try:
-            get_db()
-            print("[DB] Connected to MongoDB successfully.")
-        except DatabaseError as err:
-            print(f"[DB] Initial connection warning: {err.message}")
-    else:
-        print("[DB] MONGODB_URI is not set. Configure .env to enable persistence.")
+    status = get_db_status()
+    print(f"[DB] Engine: {status['engine']} | Connected: {status['connected']} | Persistent: {status['persistent']}")
+    if status["engine"] == "sqlite":
+        print(f"[DB] SQLite Path: {env['sqlite_db_path']}")
 
     print(f"\n⚡ {EVENT_CONSTANTS['EVENT_NAME']} Python Flask API running at http://localhost:{env['port']}")
     print(f"   Health Check: http://localhost:{env['port']}/api/health")

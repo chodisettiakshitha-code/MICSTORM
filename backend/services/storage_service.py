@@ -4,11 +4,10 @@ import secrets
 import time
 
 import requests
-from bson import Binary
-from pymongo.database import Database
 
+from backend.config.database import DatabaseClient
 from backend.config.settings import get_env
-from backend.models.collections import utc_now
+from backend.models.helpers import new_id, utc_now_iso
 from backend.utils.validation import (
     ALLOWED_IMAGE_MIME,
     MAX_SCREENSHOT_BYTES,
@@ -120,41 +119,37 @@ def _upload_cloudinary(data: bytes, mime_type: str, original_name: str, env: dic
     }
 
 
-def _store_in_mongodb(
-    db: Database,
+def _store_in_database(
+    db: DatabaseClient,
     data: bytes,
     mime_type: str,
     safe_name: str,
     registration_id: str,
     transaction_id: str,
 ) -> dict:
-    now = utc_now()
-    doc = db["payment_screenshots"].insert_one(
-        {
-            "transactionId": transaction_id.upper(),
-            "registrationId": registration_id,
-            "mimeType": mime_type,
-            "sizeBytes": len(data),
-            "originalName": safe_name,
-            "data": Binary(data),
-            "createdAt": now,
-            "updatedAt": now,
-        }
+    shot_id = new_id()
+    now = utc_now_iso()
+    db.execute(
+        """
+        INSERT INTO payment_screenshots
+        (id, transaction_id, registration_id, mime_type, size_bytes, original_name, data, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (shot_id, transaction_id.upper(), registration_id, mime_type, len(data), safe_name, data, now, now),
     )
-    doc_id = doc.inserted_id
     return {
-        "storageProvider": "mongodb",
-        "url": f"/api/admin/screenshots/{doc_id}",
-        "publicId": str(doc_id),
+        "storageProvider": "database",
+        "url": f"/api/admin/screenshots/{shot_id}",
+        "publicId": shot_id,
         "mimeType": mime_type,
         "sizeBytes": len(data),
         "originalName": safe_name,
-        "screenshotDocId": doc_id,
+        "screenshotDocId": shot_id,
     }
 
 
 def store_payment_screenshot(
-    db: Database,
+    db: DatabaseClient,
     data: bytes,
     mime_type: str,
     original_name: str,
@@ -162,13 +157,10 @@ def store_payment_screenshot(
     transaction_id: str,
 ) -> dict:
     """
-    Persist validated payment screenshot (NEVER writes to local filesystem).
-    Priority:
+    Persist validated payment screenshot (never writes to unauthenticated local folders):
       1. Vercel Blob (BLOB_READ_WRITE_TOKEN)
       2. Cloudinary (CLOUDINARY_*)
-      3. MongoDB payment_screenshots collection (served strictly behind admin auth)
-    If an external cloud upload fails and MongoDB fallback is enabled, falls back
-    gracefully so registration submission does NOT fail with HTTP 500.
+      3. Database BLOB/BYTEA table payment_screenshots (served strictly behind admin auth)
     """
     norm_mime = normalize_image_mime(mime_type, data)
     ok, msg = validate_screenshot_bytes(data, norm_mime, original_name)
@@ -181,7 +173,6 @@ def store_payment_screenshot(
     pathname = f"micstorm-2027/payments/{registration_id}-{secrets.token_hex(6)}.{ext}"
     cloud_errors: list[str] = []
 
-    # 1. Vercel Blob
     if env["blob_token"]:
         try:
             res = _upload_vercel_blob(data, pathname, norm_mime, env["blob_token"])
@@ -196,7 +187,6 @@ def store_payment_screenshot(
             logger.error("Vercel Blob screenshot upload failed: %s", blob_err)
             cloud_errors.append(f"Vercel Blob: {blob_err}")
 
-    # 2. Cloudinary
     if (
         env["cloudinary_cloud_name"]
         and env["cloudinary_api_key"]
@@ -215,15 +205,14 @@ def store_payment_screenshot(
             logger.error("Cloudinary screenshot upload failed: %s", cld_err)
             cloud_errors.append(f"Cloudinary: {cld_err}")
 
-    # 3. Persistent MongoDB binary storage (never local filesystem; admin-auth gated)
-    if env["allow_mongo_screenshot_fallback"]:
+    if env["allow_db_screenshot_fallback"]:
         if cloud_errors:
             logger.warning(
-                "Falling back to MongoDB screenshot storage for %s after cloud error(s): %s",
+                "Falling back to database screenshot storage for %s after cloud error(s): %s",
                 registration_id,
                 "; ".join(cloud_errors),
             )
-        return _store_in_mongodb(db, data, norm_mime, safe_name, registration_id, transaction_id)
+        return _store_in_database(db, data, norm_mime, safe_name, registration_id, transaction_id)
 
     if cloud_errors:
         raise StorageError(
@@ -233,7 +222,7 @@ def store_payment_screenshot(
         )
 
     raise StorageError(
-        "Persistent screenshot cloud storage is not configured. Configure Vercel Blob, Cloudinary, or enable ALLOW_MONGODB_SCREENSHOT_FALLBACK=true.",
+        "Persistent screenshot storage is not configured. Enable ALLOW_DB_SCREENSHOT_FALLBACK=true or configure Vercel Blob / Cloudinary.",
         status_code=503,
         code="STORAGE_NOT_CONFIGURED",
     )

@@ -2,19 +2,19 @@ import logging
 from urllib.parse import quote
 
 import requests
-from pymongo.database import Database
 
+from backend.config.database import DatabaseClient
 from backend.config.settings import get_env
 from backend.utils.validation import normalize_transaction_id, validate_transaction_id_format
 
 logger = logging.getLogger("micstorm.payment")
 
 
-def check_duplicate_transaction_id(db: Database, transaction_id: str) -> bool:
+def check_duplicate_transaction_id(db: DatabaseClient, transaction_id: str) -> bool:
     norm = normalize_transaction_id(transaction_id)
-    if db["registrations"].find_one({"transactionId": norm}, {"_id": 1}):
+    if db.fetch_one("SELECT id FROM registrations WHERE transaction_id = ?", (norm,)):
         return True
-    if db["payment_records"].find_one({"transactionId": norm}, {"_id": 1}):
+    if db.fetch_one("SELECT id FROM payment_records WHERE transaction_id = ?", (norm,)):
         return True
     return False
 

@@ -6,67 +6,91 @@ from datetime import datetime, timedelta, timezone
 from flask import Blueprint, Response, g, jsonify, request, send_file
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
-from pymongo import DESCENDING
 
 from backend.config.database import get_db
 from backend.config.settings import DEFAULT_UPI_INSTRUCTIONS, EVENT_CONSTANTS, get_env
 from backend.middleware.auth import require_admin_auth, require_roles
-from backend.models.collections import iso_utc, parse_object_id, serialize_doc, utc_now
+from backend.models.helpers import (
+    attendance_row_to_api,
+    email_log_row_to_api,
+    new_id,
+    payment_row_to_api,
+    registration_row_to_api,
+    settings_row_to_api,
+    utc_now_iso,
+)
 from backend.services.email_service import (
     send_payment_status_update_email,
     send_registration_emails,
 )
-from backend.utils.security import escape_csv_cell, escape_regex, hash_qr_token, sanitize_text
+from backend.utils.security import escape_csv_cell, hash_qr_token, sanitize_text
 from backend.utils.validation import validate_settings_payload
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def _build_filter(args) -> dict:
-    query: dict = {}
+def _build_where(args) -> tuple[str, list]:
+    clauses: list[str] = []
+    params: list = []
+
     domain = args.get("domain", "").strip()
     if domain in EVENT_CONSTANTS["DOMAINS"]:
-        query["domain"] = domain
+        clauses.append("domain = ?")
+        params.append(domain)
 
     pay_status = args.get("paymentStatus", "").strip()
     if pay_status in {"Pending Verification", "Verified", "Rejected"}:
-        query["paymentStatus"] = pay_status
+        clauses.append("payment_status = ?")
+        params.append(pay_status)
 
     college_cat = args.get("collegeCategory", "").strip()
     if college_cat in {"MIC College", "Other College"}:
-        query["collegeCategory"] = college_cat
+        clauses.append("college_category = ?")
+        params.append(college_cat)
 
-    college = args.get("college", "").strip()
+    college = args.get("college", "").strip().lower()
     if college:
-        query["collegeName"] = {"$regex": escape_regex(college), "$options": "i"}
+        clauses.append("LOWER(college_name) LIKE ?")
+        params.append(f"%{college}%")
 
-    search = args.get("search", "").strip()
+    search = args.get("search", "").strip().lower()
     if search:
-        rx = {"$regex": escape_regex(search), "$options": "i"}
-        query["$or"] = [
-            {"registrationId": rx},
-            {"teamName": rx},
-            {"teamLeader.email": rx},
-            {"teamLeader.fullName": rx},
-            {"secondMember.email": rx},
-            {"transactionId": rx},
-        ]
-    return query
+        like = f"%{search}%"
+        clauses.append(
+            "("
+            "LOWER(registration_id) LIKE ? OR "
+            "LOWER(team_name) LIKE ? OR "
+            "LOWER(leader_email) LIKE ? OR "
+            "LOWER(leader_full_name) LIKE ? OR "
+            "LOWER(COALESCE(second_email, '')) LIKE ? OR "
+            "LOWER(transaction_id) LIKE ?"
+            ")"
+        )
+        params.extend([like, like, like, like, like, like])
+
+    if not clauses:
+        return "", []
+    return "WHERE " + " AND ".join(clauses), params
 
 
-def _find_registration(db, id_param: str, projection: dict | None = None):
-    oid = parse_object_id(id_param)
-    flt = {"_id": oid} if oid else {"registrationId": str(id_param).strip().upper()}
-    return db["registrations"].find_one(flt, projection)
+def _find_reg_row(db, id_param: str):
+    row = db.fetch_one("SELECT * FROM registrations WHERE id = ?", (id_param,))
+    if row:
+        return row
+    return db.fetch_one("SELECT * FROM registrations WHERE registration_id = ?", (str(id_param).strip().upper(),))
 
 
 def _format_ist_str(val) -> str:
-    if isinstance(val, datetime):
-        if val.tzinfo is None:
-            val = val.replace(tzinfo=timezone.utc)
-        return val.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
-    return str(val or "")
+    if not val:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
+    except ValueError:
+        return str(val)
 
 
 @admin_bp.get("/stats")
@@ -74,96 +98,59 @@ def _format_ist_str(val) -> str:
 def get_stats():
     db = get_db()
 
-    totals = list(
-        db["registrations"].aggregate(
-            [
-                {
-                    "$group": {
-                        "_id": None,
-                        "totalRegistrations": {"$sum": 1},
-                        "totalParticipants": {"$sum": "$participantCount"},
-                        "singleMemberTeams": {
-                            "$sum": {"$cond": [{"$eq": ["$participantCount", 1]}, 1, 0]}
-                        },
-                        "twoMemberTeams": {
-                            "$sum": {"$cond": [{"$eq": ["$participantCount", 2]}, 1, 0]}
-                        },
-                        "expectedRevenue": {"$sum": "$registrationFee"},
-                        "verifiedRevenue": {
-                            "$sum": {
-                                "$cond": [
-                                    {"$eq": ["$paymentStatus", "Verified"]},
-                                    "$registrationFee",
-                                    0,
-                                ]
-                            }
-                        },
-                    }
-                }
-            ]
-        )
-    )
-    domain_counts = list(
-        db["registrations"].aggregate(
-            [
-                {
-                    "$group": {
-                        "_id": "$domain",
-                        "count": {"$sum": 1},
-                        "participants": {"$sum": "$participantCount"},
-                    }
-                }
-            ]
-        )
-    )
-    payment_counts = list(
-        db["registrations"].aggregate([{"$group": {"_id": "$paymentStatus", "count": {"$sum": 1}}}])
-    )
-    attendance_count = db["attendance"].count_documents({})
-    email_counts = list(
-        db["email_notifications"].aggregate([{"$group": {"_id": "$status", "count": {"$sum": 1}}}])
-    )
+    totals = db.fetch_one(
+        """
+        SELECT
+            COUNT(*) AS total_registrations,
+            COALESCE(SUM(participant_count), 0) AS total_participants,
+            COALESCE(SUM(CASE WHEN participant_count = 1 THEN 1 ELSE 0 END), 0) AS single_member_teams,
+            COALESCE(SUM(CASE WHEN participant_count = 2 THEN 1 ELSE 0 END), 0) AS two_member_teams,
+            COALESCE(SUM(registration_fee), 0) AS expected_revenue,
+            COALESCE(SUM(CASE WHEN payment_status = 'Verified' THEN registration_fee ELSE 0 END), 0) AS verified_revenue,
+            COALESCE(SUM(CASE WHEN payment_status = 'Pending Verification' THEN 1 ELSE 0 END), 0) AS pending_payments,
+            COALESCE(SUM(CASE WHEN payment_status = 'Verified' THEN 1 ELSE 0 END), 0) AS verified_payments,
+            COALESCE(SUM(CASE WHEN payment_status = 'Rejected' THEN 1 ELSE 0 END), 0) AS rejected_payments
+        FROM registrations
+        """
+    ) or {}
 
-    t = totals[0] if totals else {
-        "totalRegistrations": 0,
-        "totalParticipants": 0,
-        "singleMemberTeams": 0,
-        "twoMemberTeams": 0,
-        "expectedRevenue": 0,
-        "verifiedRevenue": 0,
-    }
-    pay_map = {"Pending Verification": 0, "Verified": 0, "Rejected": 0}
-    for row in payment_counts:
-        pay_map[row["_id"]] = row["count"]
-
-    domain_lookup = {d["_id"]: d for d in domain_counts}
+    domain_rows = db.fetch_all(
+        """
+        SELECT domain, COUNT(*) AS cnt, COALESCE(SUM(participant_count), 0) AS participants
+        FROM registrations
+        GROUP BY domain
+        """
+    )
+    domain_lookup = {r["domain"]: r for r in domain_rows}
     domains = [
         {
             "domain": dom,
-            "count": (domain_lookup.get(dom) or {}).get("count", 0),
-            "participants": (domain_lookup.get(dom) or {}).get("participants", 0),
+            "count": int((domain_lookup.get(dom) or {}).get("cnt", 0)),
+            "participants": int((domain_lookup.get(dom) or {}).get("participants", 0)),
         }
         for dom in EVENT_CONSTANTS["DOMAINS"]
     ]
 
+    att_row = db.fetch_one("SELECT COUNT(*) AS cnt FROM attendance") or {"cnt": 0}
+    email_rows = db.fetch_all("SELECT status, COUNT(*) AS cnt FROM email_notifications GROUP BY status")
     email_map = {"Sent": 0, "Failed": 0, "Skipped": 0, "Pending": 0}
-    for row in email_counts:
-        email_map[row["_id"]] = row["count"]
+    for er in email_rows:
+        email_map[er["status"]] = int(er["cnt"])
 
     return jsonify(
         {
             "success": True,
             "stats": {
-                "totalRegistrations": t["totalRegistrations"],
-                "totalParticipants": t["totalParticipants"],
-                "singleMemberTeams": t["singleMemberTeams"],
-                "twoMemberTeams": t["twoMemberTeams"],
-                "expectedRevenue": t["expectedRevenue"],
-                "verifiedRevenue": t["verifiedRevenue"],
-                "pendingPayments": pay_map["Pending Verification"],
-                "verifiedPayments": pay_map["Verified"],
-                "rejectedPayments": pay_map["Rejected"],
-                "checkedInTeams": attendance_count,
+                "totalRegistrations": int(totals.get("total_registrations") or 0),
+                "totalParticipants": int(totals.get("total_participants") or 0),
+                "singleMemberTeams": int(totals.get("single_member_teams") or 0),
+                "twoMemberTeams": int(totals.get("two_member_teams") or 0),
+                "expectedRevenue": int(totals.get("expected_revenue") or 0),
+                "verifiedRevenue": int(totals.get("verified_revenue") or 0),
+                "pendingPayments": int(totals.get("pending_payments") or 0),
+                "verifiedPayments": int(totals.get("verified_payments") or 0),
+                "rejectedPayments": int(totals.get("rejected_payments") or 0),
+                "checkedInTeams": int(att_row.get("cnt") or 0),
                 "domains": domains,
                 "emailSummary": email_map,
             },
@@ -175,7 +162,7 @@ def get_stats():
 @require_admin_auth
 def list_registrations():
     db = get_db()
-    flt = _build_filter(request.args)
+    where_sql, params = _build_where(request.args)
 
     try:
         page = max(1, int(request.args.get("page", 1)))
@@ -185,54 +172,30 @@ def list_registrations():
         limit = min(100, max(1, int(request.args.get("limit", 25))))
     except ValueError:
         limit = 25
-    skip = (page - 1) * limit
+    offset = (page - 1) * limit
 
-    total = db["registrations"].count_documents(flt)
-    items = list(
-        db["registrations"]
-        .find(flt, {"qrTokenPreview": 0})
-        .sort("createdAt", DESCENDING)
-        .skip(skip)
-        .limit(limit)
+    count_row = db.fetch_one(f"SELECT COUNT(*) AS cnt FROM registrations {where_sql}", params)
+    total = int((count_row or {}).get("cnt") or 0)
+
+    rows = db.fetch_all(
+        f"SELECT * FROM registrations {where_sql} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        [*params, limit, offset],
     )
 
-    reg_oids = [doc["_id"] for doc in items]
-    payments = list(
-        db["payment_records"].find(
-            {"registration": {"$in": reg_oids}},
-            {
-                "registration": 1,
-                "status": 1,
-                "screenshot": 1,
-                "verificationMethod": 1,
-                "reviewedByEmail": 1,
-                "reviewedAt": 1,
-                "rejectionReason": 1,
-            },
-        )
-    )
-    attendances = list(
-        db["attendance"].find(
-            {"registration": {"$in": reg_oids}},
-            {"registration": 1, "checkedInAt": 1, "checkedInByEmail": 1, "method": 1},
-        )
-    )
-
-    pay_by_reg = {str(p["registration"]): serialize_doc(p) for p in payments}
-    att_by_reg = {str(a["registration"]): serialize_doc(a) for a in attendances}
-
-    enriched = []
-    for doc in items:
-        sdoc = serialize_doc(doc)
-        sdoc["payment"] = pay_by_reg.get(sdoc["_id"])
-        sdoc["attendance"] = att_by_reg.get(sdoc["_id"])
-        enriched.append(sdoc)
+    items = []
+    for row in rows:
+        reg_api = registration_row_to_api(row, include_qr_token=False)
+        pay_row = db.fetch_one("SELECT * FROM payment_records WHERE registration_pk = ?", (row["id"],))
+        att_row = db.fetch_one("SELECT * FROM attendance WHERE registration_pk = ?", (row["id"],))
+        reg_api["payment"] = payment_row_to_api(pay_row)
+        reg_api["attendance"] = attendance_row_to_api(att_row)
+        items.append(reg_api)
 
     pages = max(1, math.ceil(total / limit))
     return jsonify(
         {
             "success": True,
-            "items": enriched,
+            "items": items,
             "pagination": {"page": page, "limit": limit, "total": total, "pages": pages},
         }
     )
@@ -242,29 +205,30 @@ def list_registrations():
 @require_admin_auth
 def get_registration_detail(id_param: str):
     db = get_db()
-    reg = _find_registration(db, id_param)
-    if not reg:
+    row = _find_reg_row(db, id_param)
+    if not row:
         return jsonify({"success": False, "message": "Registration not found."}), 404
 
-    payment = db["payment_records"].find_one({"registration": reg["_id"]})
-    attendance = db["attendance"].find_one({"registration": reg["_id"]})
-    emails = list(
-        db["email_notifications"].find({"registration": reg["_id"]}).sort("createdAt", DESCENDING)
+    pay_row = db.fetch_one("SELECT * FROM payment_records WHERE registration_pk = ?", (row["id"],))
+    att_row = db.fetch_one("SELECT * FROM attendance WHERE registration_pk = ?", (row["id"],))
+    email_rows = db.fetch_all(
+        "SELECT * FROM email_notifications WHERE registration_pk = ? ORDER BY created_at DESC",
+        (row["id"],),
     )
 
     env = get_env()
-    sreg = serialize_doc(reg)
-    token = reg.get("qrTokenPreview", "")
-    sreg["verifyUrl"] = f"{env['app_base_url']}/verify/{token}" if token else ""
-    sreg["verifyToken"] = token
+    reg_api = registration_row_to_api(row, include_qr_token=True)
+    token = reg_api.get("qrTokenPreview", "")
+    reg_api["verifyUrl"] = f"{env['app_base_url']}/verify/{token}" if token else ""
+    reg_api["verifyToken"] = token
 
     return jsonify(
         {
             "success": True,
-            "registration": sreg,
-            "payment": serialize_doc(payment),
-            "attendance": serialize_doc(attendance),
-            "emails": [serialize_doc(e) for e in emails],
+            "registration": reg_api,
+            "payment": payment_row_to_api(pay_row),
+            "attendance": attendance_row_to_api(att_row),
+            "emails": [email_log_row_to_api(e) for e in email_rows],
         }
     )
 
@@ -272,20 +236,17 @@ def get_registration_detail(id_param: str):
 @admin_bp.get("/screenshots/<doc_id>")
 @require_admin_auth
 def get_screenshot(doc_id: str):
-    oid = parse_object_id(doc_id)
-    if not oid:
-        return jsonify({"success": False, "message": "Invalid screenshot ID."}), 400
-
     db = get_db()
-    doc = db["payment_screenshots"].find_one({"_id": oid})
+    doc = db.fetch_one("SELECT registration_id, mime_type, data FROM payment_screenshots WHERE id = ?", (doc_id,))
     if not doc:
         return jsonify({"success": False, "message": "Screenshot not found."}), 404
 
+    raw_bytes = bytes(doc["data"])
     resp = send_file(
-        io.BytesIO(bytes(doc["data"])),
-        mimetype=doc["mimeType"],
+        io.BytesIO(raw_bytes),
+        mimetype=doc["mime_type"],
         as_attachment=False,
-        download_name=f"{doc['registrationId']}-payment.png",
+        download_name=f"{doc['registration_id']}-payment.png",
     )
     resp.headers["Cache-Control"] = "private, max-age=300"
     return resp
@@ -312,8 +273,8 @@ def update_payment_status(id_param: str):
         )
 
     db = get_db()
-    reg = _find_registration(db, id_param)
-    if not reg:
+    row = _find_reg_row(db, id_param)
+    if not row:
         return jsonify({"success": False, "message": "Registration not found."}), 404
 
     reg_status = (
@@ -323,31 +284,40 @@ def update_payment_status(id_param: str):
         if status == "Rejected"
         else "Pending Payment Verification"
     )
-    now = utc_now()
-    db["registrations"].update_one(
-        {"_id": reg["_id"]},
-        {"$set": {"paymentStatus": status, "registrationStatus": reg_status, "updatedAt": now}},
+    now = utc_now_iso()
+    db.execute(
+        "UPDATE registrations SET payment_status = ?, registration_status = ?, updated_at = ? WHERE id = ?",
+        (status, reg_status, now, row["id"]),
     )
-    db["payment_records"].update_one(
-        {"registration": reg["_id"]},
-        {
-            "$set": {
-                "status": status,
-                "verificationMethod": "manual_admin",
-                "verifiedAmount": reg["registrationFee"] if status == "Verified" else None,
-                "reviewedBy": parse_object_id(g.admin["id"]),
-                "reviewedByEmail": g.admin["email"],
-                "reviewedAt": now,
-                "rejectionReason": rejection_reason if status == "Rejected" else "",
-                "updatedAt": now,
-            }
-        },
+    db.execute(
+        """
+        UPDATE payment_records
+        SET status = ?, verification_method = ?, verified_amount = ?,
+            reviewed_by = ?, reviewed_by_email = ?, reviewed_at = ?,
+            rejection_reason = ?, updated_at = ?
+        WHERE registration_pk = ?
+        """,
+        (
+            status,
+            "manual_admin",
+            int(row["registration_fee"]) if status == "Verified" else None,
+            g.admin["id"],
+            g.admin["email"],
+            now,
+            rejection_reason if status == "Rejected" else "",
+            now,
+            row["id"],
+        ),
     )
 
     email_status = None
     if notify_leader and status in {"Verified", "Rejected"}:
-        res = send_payment_status_update_email(db, reg, status, rejection_reason)
-        email_status = res["status"]
+        reg_api = registration_row_to_api(row)
+        try:
+            res = send_payment_status_update_email(db, reg_api, status, rejection_reason)
+            email_status = res["status"]
+        except Exception:
+            email_status = "Failed"
 
     return jsonify(
         {
@@ -364,19 +334,20 @@ def update_payment_status(id_param: str):
 @require_admin_auth
 def resend_email(id_param: str):
     db = get_db()
-    reg = _find_registration(db, id_param)
-    if not reg:
+    row = _find_reg_row(db, id_param)
+    if not row:
         return jsonify({"success": False, "message": "Registration not found."}), 404
 
-    settings = db["settings"].find_one({"key": "global"}) or {}
+    settings_row = db.fetch_one("SELECT organizer_notification_email FROM settings WHERE key = ?", ("global",))
     env = get_env()
-    token = reg.get("qrTokenPreview", "")
+    reg_api = registration_row_to_api(row, include_qr_token=True)
+    token = reg_api.get("qrTokenPreview", "")
     verify_url = f"{env['app_base_url']}/verify/{token}" if token else ""
     result = send_registration_emails(
         db=db,
-        registration=reg,
+        registration=reg_api,
         verify_url=verify_url,
-        organizer_email_override=settings.get("organizerNotificationEmail")
+        organizer_email_override=(settings_row or {}).get("organizer_notification_email")
         or env["organizer_notification_email"],
     )
     return jsonify(
@@ -409,13 +380,13 @@ def check_in_attendance():
     extracted = url_match.group(1) if url_match else raw
 
     if re.match(r"^MS27-", raw, re.I):
-        reg = db["registrations"].find_one({"registrationId": raw.upper()})
+        row = db.fetch_one("SELECT * FROM registrations WHERE registration_id = ?", (raw.upper(),))
     elif re.match(r"^[a-fA-F0-9]{24,128}$", extracted):
-        reg = db["registrations"].find_one({"qrTokenHash": hash_qr_token(extracted)})
+        row = db.fetch_one("SELECT * FROM registrations WHERE qr_token_hash = ?", (hash_qr_token(extracted),))
     else:
-        reg = db["registrations"].find_one({"registrationId": raw.upper()})
+        row = db.fetch_one("SELECT * FROM registrations WHERE registration_id = ?", (raw.upper(),))
 
-    if not reg:
+    if not row:
         return (
             jsonify(
                 {
@@ -426,71 +397,76 @@ def check_in_attendance():
             404,
         )
 
-    if reg.get("paymentStatus") == "Rejected":
+    if row.get("payment_status") == "Rejected":
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "PAYMENT_REJECTED",
-                    "message": f"Cannot check in {reg['registrationId']}: payment was rejected.",
+                    "message": f"Cannot check in {row['registration_id']}: payment was rejected.",
                 }
             ),
             400,
         )
 
     reg_summary = {
-        "registrationId": reg["registrationId"],
-        "teamName": reg["teamName"],
-        "domain": reg["domain"],
-        "teamLeaderName": (reg.get("teamLeader") or {}).get("fullName", ""),
-        "secondMemberName": (
-            (reg.get("secondMember") or {}).get("fullName")
-            if reg.get("hasSecondMember")
-            else None
-        ),
-        "participantCount": reg["participantCount"],
-        "paymentStatus": reg["paymentStatus"],
+        "registrationId": row["registration_id"],
+        "teamName": row["team_name"],
+        "domain": row["domain"],
+        "teamLeaderName": row["leader_full_name"],
+        "secondMemberName": row["second_full_name"] if row["has_second_member"] else None,
+        "participantCount": int(row["participant_count"]),
+        "paymentStatus": row["payment_status"],
     }
 
-    existing = db["attendance"].find_one({"registration": reg["_id"]})
+    existing = db.fetch_one("SELECT * FROM attendance WHERE registration_pk = ?", (row["id"],))
     if existing:
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "ALREADY_CHECKED_IN",
-                    "message": f"Duplicate check-in prevented: {reg['registrationId']} ({reg['teamName']}) already checked in.",
-                    "attendance": serialize_doc(existing),
+                    "message": f"Duplicate check-in prevented: {row['registration_id']} ({row['team_name']}) already checked in.",
+                    "attendance": attendance_row_to_api(existing),
                     "registration": reg_summary,
                 }
             ),
             409,
         )
 
-    now = utc_now()
-    att_doc = {
-        "registration": reg["_id"],
-        "registrationId": reg["registrationId"],
-        "teamName": reg["teamName"],
-        "domain": reg["domain"],
-        "participantCount": reg["participantCount"],
-        "checkedInAt": now,
-        "checkedInBy": parse_object_id(g.admin["id"]),
-        "checkedInByEmail": g.admin["email"],
-        "method": method,
-        "notes": notes,
-        "createdAt": now,
-        "updatedAt": now,
-    }
-    res = db["attendance"].insert_one(att_doc)
-    att_doc["_id"] = res.inserted_id
+    att_id = new_id()
+    now = utc_now_iso()
+    db.execute(
+        """
+        INSERT INTO attendance
+        (id, registration_pk, registration_id, team_name, domain, participant_count,
+         checked_in_at, checked_in_by, checked_in_by_email, method, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            att_id,
+            row["id"],
+            row["registration_id"],
+            row["team_name"],
+            row["domain"],
+            int(row["participant_count"]),
+            now,
+            g.admin["id"],
+            g.admin["email"],
+            method,
+            notes,
+            now,
+            now,
+        ),
+    )
+    saved = db.fetch_one("SELECT * FROM attendance WHERE id = ?", (att_id,))
 
     return (
         jsonify(
             {
                 "success": True,
-                "message": f"Check-in successful for {reg['teamName']} ({reg['registrationId']})!",
-                "attendance": serialize_doc(att_doc),
+                "message": f"Check-in successful for {row['team_name']} ({row['registration_id']})!",
+                "attendance": attendance_row_to_api(saved),
                 "registration": reg_summary,
             }
         ),
@@ -502,8 +478,8 @@ def check_in_attendance():
 @require_admin_auth
 def export_csv():
     db = get_db()
-    flt = _build_filter(request.args)
-    items = list(db["registrations"].find(flt).sort("createdAt", DESCENDING))
+    where_sql, params = _build_where(request.args)
+    rows = db.fetch_all(f"SELECT * FROM registrations {where_sql} ORDER BY created_at DESC", params)
 
     headers = [
         "Registration ID",
@@ -531,40 +507,36 @@ def export_csv():
         "Registered At",
     ]
     lines = [",".join(escape_csv_cell(h) for h in headers)]
-    for r in items:
-        leader = r.get("teamLeader") or {}
-        second = r.get("secondMember") or {}
-        eds = r.get("emailDeliveryStatus") or {}
-        row = [
-            r.get("registrationId"),
-            r.get("teamName"),
+    for r in rows:
+        csv_row = [
+            r.get("registration_id"),
+            r.get("team_name"),
             r.get("domain"),
-            r.get("collegeName"),
-            r.get("collegeCategory"),
+            r.get("college_name"),
+            r.get("college_category"),
             r.get("department"),
-            r.get("yearOfStudy"),
-            leader.get("fullName"),
-            leader.get("email"),
-            leader.get("mobile"),
-            leader.get("collegeId", ""),
-            second.get("fullName", ""),
-            second.get("email", ""),
-            second.get("mobile", ""),
-            second.get("collegeId", ""),
-            r.get("participantCount"),
-            r.get("registrationFee"),
-            r.get("transactionId"),
-            r.get("paymentStatus"),
-            r.get("registrationStatus"),
-            (eds.get("organizer") or {}).get("status", ""),
-            (eds.get("leader") or {}).get("status", ""),
-            iso_utc(r.get("createdAt")) or "",
+            r.get("year_of_study"),
+            r.get("leader_full_name"),
+            r.get("leader_email"),
+            r.get("leader_mobile"),
+            r.get("leader_college_id", ""),
+            r.get("second_full_name") or "",
+            r.get("second_email") or "",
+            r.get("second_mobile") or "",
+            r.get("second_college_id") or "",
+            r.get("participant_count"),
+            r.get("registration_fee"),
+            r.get("transaction_id"),
+            r.get("payment_status"),
+            r.get("registration_status"),
+            r.get("email_org_status", ""),
+            r.get("email_leader_status", ""),
+            r.get("created_at") or "",
         ]
-        lines.append(",".join(escape_csv_cell(c) for c in row))
+        lines.append(",".join(escape_csv_cell(c) for c in csv_row))
 
-    csv_body = "\r\n".join(lines)
     return Response(
-        csv_body,
+        "\r\n".join(lines),
         mimetype="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="MIC-STORM-2027-Registrations.csv"'},
     )
@@ -574,8 +546,8 @@ def export_csv():
 @require_admin_auth
 def export_excel():
     db = get_db()
-    flt = _build_filter(request.args)
-    items = list(db["registrations"].find(flt).sort("createdAt", DESCENDING))
+    where_sql, params = _build_where(request.args)
+    rows = db.fetch_all(f"SELECT * FROM registrations {where_sql} ORDER BY created_at DESC", params)
 
     wb = Workbook()
     ws = wb.active
@@ -611,31 +583,29 @@ def export_excel():
         cell.fill = header_fill
         cell.font = header_font
 
-    for r in items:
-        leader = r.get("teamLeader") or {}
-        second = r.get("secondMember") or {}
+    for r in rows:
         ws.append(
             [
-                r.get("registrationId", ""),
-                r.get("teamName", ""),
+                r.get("registration_id", ""),
+                r.get("team_name", ""),
                 r.get("domain", ""),
-                r.get("collegeName", ""),
-                r.get("collegeCategory", ""),
+                r.get("college_name", ""),
+                r.get("college_category", ""),
                 r.get("department", ""),
-                r.get("yearOfStudy", ""),
-                leader.get("fullName", ""),
-                leader.get("email", ""),
-                leader.get("mobile", ""),
-                leader.get("collegeId", ""),
-                second.get("fullName", ""),
-                second.get("email", ""),
-                second.get("mobile", ""),
-                r.get("participantCount", ""),
-                r.get("registrationFee", ""),
-                r.get("transactionId", ""),
-                r.get("paymentStatus", ""),
-                r.get("registrationStatus", ""),
-                _format_ist_str(r.get("createdAt")),
+                r.get("year_of_study", ""),
+                r.get("leader_full_name", ""),
+                r.get("leader_email", ""),
+                r.get("leader_mobile", ""),
+                r.get("leader_college_id", ""),
+                r.get("second_full_name") or "",
+                r.get("second_email") or "",
+                r.get("second_mobile") or "",
+                r.get("participant_count", ""),
+                r.get("registration_fee", ""),
+                r.get("transaction_id", ""),
+                r.get("payment_status", ""),
+                r.get("registration_status", ""),
+                _format_ist_str(r.get("created_at")),
             ]
         )
 
@@ -658,24 +628,30 @@ def export_excel():
 @require_admin_auth
 def get_settings():
     db = get_db()
-    settings = db["settings"].find_one({"key": "global"})
-    if not settings:
-        env = get_env()
-        settings = {
-            "upiId": env["default_upi_id"],
-            "upiPayeeName": env["default_upi_payee_name"],
-            "upiInstructions": DEFAULT_UPI_INSTRUCTIONS,
-            "paymentQrDataUrl": "",
-            "registrationDeadlineIso": EVENT_CONSTANTS["REGISTRATION_DEADLINE_ISO"],
-            "registrationDeadlineLabel": EVENT_CONSTANTS["REGISTRATION_DEADLINE_LABEL"],
-            "eventDateLabel": EVENT_CONSTANTS["EVENT_DATE_LABEL"],
-            "eventTiming": EVENT_CONSTANTS["EVENT_TIMING"],
-            "venue": EVENT_CONSTANTS["VENUE"],
-            "organizerNotificationEmail": env["organizer_notification_email"],
-            "registrationsOpen": True,
-            "paymentProvider": env["payment_verification_provider"],
+    row = db.fetch_one("SELECT * FROM settings WHERE key = ?", ("global",))
+    if row:
+        return jsonify({"success": True, "settings": settings_row_to_api(row)})
+
+    env = get_env()
+    return jsonify(
+        {
+            "success": True,
+            "settings": {
+                "upiId": env["default_upi_id"],
+                "upiPayeeName": env["default_upi_payee_name"],
+                "upiInstructions": DEFAULT_UPI_INSTRUCTIONS,
+                "paymentQrDataUrl": "",
+                "registrationDeadlineIso": EVENT_CONSTANTS["REGISTRATION_DEADLINE_ISO"],
+                "registrationDeadlineLabel": EVENT_CONSTANTS["REGISTRATION_DEADLINE_LABEL"],
+                "eventDateLabel": EVENT_CONSTANTS["EVENT_DATE_LABEL"],
+                "eventTiming": EVENT_CONSTANTS["EVENT_TIMING"],
+                "venue": EVENT_CONSTANTS["VENUE"],
+                "organizerNotificationEmail": env["organizer_notification_email"],
+                "registrationsOpen": True,
+                "paymentProvider": env["payment_verification_provider"],
+            },
         }
-    return jsonify({"success": True, "settings": serialize_doc(settings)})
+    )
 
 
 @admin_bp.put("/settings")
@@ -687,20 +663,69 @@ def update_settings():
     if not ok:
         return jsonify({"success": False, "message": result}), 400
 
-    update = result
-    now = utc_now()
-    update["updatedByEmail"] = g.admin["email"]
-    update["updatedAt"] = now
-
     db = get_db()
-    db["settings"].update_one(
-        {"key": "global"},
-        {"$set": update, "$setOnInsert": {"key": "global", "createdAt": now}},
-        upsert=True,
+    existing = db.fetch_one("SELECT * FROM settings WHERE key = ?", ("global",))
+    env = get_env()
+    now = utc_now_iso()
+
+    def pick(camel_key: str, snake_key: str, default_val):
+        if camel_key in result:
+            return result[camel_key]
+        if existing and existing.get(snake_key) is not None:
+            return existing[snake_key]
+        return default_val
+
+    vals = (
+        pick("upiId", "upi_id", env["default_upi_id"]),
+        pick("upiPayeeName", "upi_payee_name", env["default_upi_payee_name"]),
+        pick("upiInstructions", "upi_instructions", DEFAULT_UPI_INSTRUCTIONS),
+        pick("paymentQrDataUrl", "payment_qr_data_url", ""),
+        pick("registrationDeadlineIso", "registration_deadline_iso", EVENT_CONSTANTS["REGISTRATION_DEADLINE_ISO"]),
+        pick("registrationDeadlineLabel", "registration_deadline_label", EVENT_CONSTANTS["REGISTRATION_DEADLINE_LABEL"]),
+        pick("eventDateLabel", "event_date_label", EVENT_CONSTANTS["EVENT_DATE_LABEL"]),
+        pick("eventTiming", "event_timing", EVENT_CONSTANTS["EVENT_TIMING"]),
+        pick("venue", "venue", EVENT_CONSTANTS["VENUE"]),
+        pick("organizerNotificationEmail", "organizer_notification_email", env["organizer_notification_email"]),
+        1 if pick("registrationsOpen", "registrations_open", True) else 0,
+        pick("paymentProvider", "payment_provider", env["payment_verification_provider"]),
+        g.admin["email"],
+        now,
     )
-    saved = db["settings"].find_one({"key": "global"})
+
+    if existing:
+        db.execute(
+            """
+            UPDATE settings
+            SET upi_id=?, upi_payee_name=?, upi_instructions=?, payment_qr_data_url=?,
+                registration_deadline_iso=?, registration_deadline_label=?,
+                event_date_label=?, event_timing=?, venue=?,
+                organizer_notification_email=?, registrations_open=?,
+                payment_provider=?, updated_by_email=?, updated_at=?
+            WHERE key='global'
+            """,
+            vals,
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO settings (
+                key, upi_id, upi_payee_name, upi_instructions, payment_qr_data_url,
+                registration_deadline_iso, registration_deadline_label,
+                event_date_label, event_timing, venue,
+                organizer_notification_email, registrations_open,
+                payment_provider, updated_by_email, created_at, updated_at
+            ) VALUES ('global', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (*vals, now),
+        )
+
+    saved = db.fetch_one("SELECT * FROM settings WHERE key = ?", ("global",))
     return jsonify(
-        {"success": True, "message": "Settings saved successfully.", "settings": serialize_doc(saved)}
+        {
+            "success": True,
+            "message": "Settings saved successfully.",
+            "settings": settings_row_to_api(saved),
+        }
     )
 
 
@@ -708,5 +733,5 @@ def update_settings():
 @require_admin_auth
 def get_email_logs():
     db = get_db()
-    logs = list(db["email_notifications"].find({}).sort("createdAt", DESCENDING).limit(100))
-    return jsonify({"success": True, "logs": [serialize_doc(l) for l in logs]})
+    rows = db.fetch_all("SELECT * FROM email_notifications ORDER BY created_at DESC LIMIT 100")
+    return jsonify({"success": True, "logs": [email_log_row_to_api(r) for r in rows]})

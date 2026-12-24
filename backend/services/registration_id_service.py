@@ -1,10 +1,9 @@
 import secrets
-from pymongo.database import Database
-from backend.models.collections import next_sequence
+from backend.config.database import DatabaseClient
 
 
-def generate_registration_id(db: Database) -> str:
+def generate_registration_id(db: DatabaseClient) -> str:
     """Atomic, human-readable, collision-resistant ID: MS27-0001-A9F2."""
-    seq = next_sequence(db, "registration_ms27")
+    seq = db.next_sequence("registration_ms27")
     suffix = secrets.token_hex(2).upper()
     return f"MS27-{seq:04d}-{suffix}"

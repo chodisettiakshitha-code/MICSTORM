@@ -1,18 +1,16 @@
-import os
 import sys
 
 from backend.config.database import get_db
 from backend.config.settings import get_env
-from backend.models.collections import utc_now
+from backend.models.helpers import new_id, utc_now_iso
 from backend.utils.security import hash_password
 
 
 def seed_admin() -> None:
-    # Load .env via settings module
-    get_env()
-    name = os.getenv("ADMIN_DEFAULT_NAME", "MIC STORM Super Admin").strip()
-    email = os.getenv("ADMIN_DEFAULT_EMAIL", "").strip().lower()
-    password = os.getenv("ADMIN_DEFAULT_PASSWORD", "")
+    env = get_env()
+    name = env["admin_default_name"]
+    email = env["admin_default_email"]
+    password = env["admin_default_password"]
 
     if not email or not password:
         print(
@@ -25,37 +23,28 @@ def seed_admin() -> None:
         sys.exit(1)
 
     db = get_db()
-    now = utc_now()
+    now = utc_now_iso()
     password_hash = hash_password(password)
-    existing = db["admin_users"].find_one({"email": email})
+    existing = db.fetch_one("SELECT id FROM admin_users WHERE email = ?", (email,))
     if existing:
-        db["admin_users"].update_one(
-            {"_id": existing["_id"]},
-            {
-                "$set": {
-                    "name": name,
-                    "passwordHash": password_hash,
-                    "role": "super_admin",
-                    "isActive": True,
-                    "updatedAt": now,
-                }
-            },
+        db.execute(
+            """
+            UPDATE admin_users
+            SET name = ?, password_hash = ?, role = 'super_admin', is_active = 1, updated_at = ?
+            WHERE id = ?
+            """,
+            (name, password_hash, now, existing["id"]),
         )
-        print(f"Updated existing super_admin account: {email}")
+        print(f"Updated existing super_admin account ({db.dialect}): {email}")
     else:
-        db["admin_users"].insert_one(
-            {
-                "name": name,
-                "email": email,
-                "passwordHash": password_hash,
-                "role": "super_admin",
-                "isActive": True,
-                "lastLoginAt": None,
-                "createdAt": now,
-                "updatedAt": now,
-            }
+        db.execute(
+            """
+            INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+            """,
+            (new_id(), name, email, password_hash, now, now),
         )
-        print(f"Created super_admin account: {email}")
+        print(f"Created super_admin account ({db.dialect}): {email}")
 
 
 if __name__ == "__main__":

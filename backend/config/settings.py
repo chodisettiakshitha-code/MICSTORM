@@ -63,6 +63,13 @@ def _as_int(value: str | None, default: int) -> int:
         return default
 
 
+def _default_sqlite_path() -> str:
+    # Vercel project root is read-only; /tmp is writable across warm invocations
+    if os.getenv("VERCEL"):
+        return "/tmp/micstorm2027.db"
+    return str(ROOT_DIR / "backend" / "data" / "micstorm2027.db")
+
+
 def get_env() -> dict:
     vercel_url = os.getenv("VERCEL_URL", "").strip()
     default_base = f"https://{vercel_url}" if vercel_url else "http://localhost:5174"
@@ -81,6 +88,10 @@ def get_env() -> dict:
         if not qr_secret:
             qr_secret = "dev-only-qr-secret-change-in-production-32chars"
 
+    database_url = (
+        os.getenv("DATABASE_URL", "").strip() or os.getenv("POSTGRES_URL", "").strip()
+    )
+
     return {
         "env_name": os.getenv("FLASK_ENV") or os.getenv("NODE_ENV") or "development",
         "is_production": IS_PRODUCTION,
@@ -88,10 +99,14 @@ def get_env() -> dict:
         "port": _as_int(os.getenv("PORT"), 5000),
         "app_base_url": (os.getenv("APP_BASE_URL", "").strip() or default_base).rstrip("/"),
         "cors_origins": cors_origins,
-        "mongodb_uri": os.getenv("MONGODB_URI", "").strip(),
-        "mongodb_db_name": os.getenv("MONGODB_DB_NAME", "").strip(),
+        # Database: SQLite by default; optional Postgres (Vercel Postgres / Neon / Supabase)
+        "sqlite_db_path": os.getenv("SQLITE_DB_PATH", "").strip() or _default_sqlite_path(),
+        "database_url": database_url,
         "jwt_secret": jwt_secret,
         "qr_token_secret": qr_secret,
+        "admin_default_name": os.getenv("ADMIN_DEFAULT_NAME", "MIC STORM Super Admin").strip(),
+        "admin_default_email": os.getenv("ADMIN_DEFAULT_EMAIL", "").strip().lower(),
+        "admin_default_password": os.getenv("ADMIN_DEFAULT_PASSWORD", ""),
         "admin_setup_key": os.getenv("ADMIN_SETUP_KEY", "").strip(),
         "organizer_notification_email": (
             os.getenv("ORGANIZER_NOTIFICATION_EMAIL", "").strip()
@@ -112,8 +127,8 @@ def get_env() -> dict:
         "cloudinary_cloud_name": os.getenv("CLOUDINARY_CLOUD_NAME", "").strip(),
         "cloudinary_api_key": os.getenv("CLOUDINARY_API_KEY", "").strip(),
         "cloudinary_api_secret": os.getenv("CLOUDINARY_API_SECRET", "").strip(),
-        "allow_mongo_screenshot_fallback": _as_bool(
-            os.getenv("ALLOW_MONGODB_SCREENSHOT_FALLBACK"), True
+        "allow_db_screenshot_fallback": _as_bool(
+            os.getenv("ALLOW_DB_SCREENSHOT_FALLBACK"), True
         ),
         "payment_verification_provider": (
             os.getenv("PAYMENT_VERIFICATION_PROVIDER", "manual_upi") or "manual_upi"
@@ -140,6 +155,4 @@ def missing_production_secrets() -> list[str]:
             missing.append("JWT_SECRET")
         if not env["qr_token_secret"] or len(env["qr_token_secret"]) < 24:
             missing.append("QR_TOKEN_SECRET")
-        if not env["mongodb_uri"]:
-            missing.append("MONGODB_URI")
     return missing

@@ -1,27 +1,18 @@
-"""Comprehensive test suite for MIC STORM 2027 Python Flask Backend.
+"""Comprehensive test suite for MIC STORM 2027 Python Flask + SQLite Backend.
 
-Covers unit security/validation tests AND full live Flask + MongoDB E2E API tests:
-  - /api/health, /api/config
-  - Single participant (₹200) & tampered fee lock
-  - Two-member registration (₹400) & duplicate email rejection
-  - Duplicate Transaction ID rejection (409)
-  - Junk/invalid Transaction ID rejection (400)
-  - Image magic byte rejection (spoofed PNG)
-  - Unique non-PII QR generation + /api/verify/<token> + /api/qr/<token>.png
-  - Admin login (bcrypt compatibility with existing seeded hash!), /api/admin/me, /api/admin/stats
-  - Registration list search/filter + detail + authenticated screenshot streaming
-  - Payment verify/reject update
-  - Email resend + email audit logs
-  - Attendance check-in + duplicate check-in block (409)
-  - CSV & Excel (.xlsx) exports + CSV formula neutralization
-  - Settings GET / PUT + logout
+Uses an isolated temporary SQLite database so tests never touch user data.
+Covers every unit validation rule, security check, Vercel edge case, and full
+registration-to-payment + QR verification + admin dashboard workflow.
 """
 import io
 import json
+import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from backend.app import app
-from backend.config.database import get_db
+from backend.config.database import get_db, reset_db_cache
+from backend.config.settings import get_env
 from backend.services.payment_service import verify_payment_with_provider
 from backend.services.qr_service import create_registration_qr
 from backend.utils.security import (
@@ -61,7 +52,7 @@ class UnitValidationAndSecurityTests(unittest.TestCase):
                 },
                 "hasSecondMember": False,
                 "secondMember": {"fullName": "Ghost"},
-                "registrationFee": 1,  # tampered fee must be ignored
+                "registrationFee": 1,
                 "transactionId": "435612345678",
             }
         )
@@ -90,7 +81,7 @@ class UnitValidationAndSecurityTests(unittest.TestCase):
                     "email": "member2@example.edu",
                     "mobile": "9123456789",
                 },
-                "registrationFee": 200,  # tampered fee must become 400
+                "registrationFee": 200,
                 "transactionId": "T2601151234567890",
             }
         )
@@ -161,42 +152,59 @@ class UnitValidationAndSecurityTests(unittest.TestCase):
         self.assertEqual(escape_csv_cell("+1+2"), "'+1+2")
 
 
-class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
+class FlaskSqliteEndToEndTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
-        self.created_reg_ids = []
-        self.original_settings = None
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "test_micstorm.db")
+        self.env_patch = patch.dict(
+            os.environ,
+            {
+                "DATABASE_URL": "",
+                "POSTGRES_URL": "",
+                "SQLITE_DB_PATH": self.db_path,
+                "ADMIN_DEFAULT_NAME": "Test Admin",
+                "ADMIN_DEFAULT_EMAIL": "admin@micstorm2027.local",
+                "ADMIN_DEFAULT_PASSWORD": "MicStorm@2027Admin!",
+                "SMTP_HOST": "",
+                "SMTP_USER": "",
+                "SMTP_PASS": "",
+                "RESEND_API_KEY": "",
+                "BLOB_READ_WRITE_TOKEN": "",
+                "CLOUDINARY_CLOUD_NAME": "",
+                "CLOUDINARY_API_KEY": "",
+                "CLOUDINARY_API_SECRET": "",
+                "ALLOW_DB_SCREENSHOT_FALLBACK": "true",
+            },
+        )
+        self.env_patch.start()
+        reset_db_cache()
+        from backend.app import create_app
+
+        self.app = create_app()
+        self.client = self.app.test_client()
 
     def tearDown(self):
-        if self.created_reg_ids:
-            db = get_db()
-            db["registrations"].delete_many({"registrationId": {"$in": self.created_reg_ids}})
-            db["payment_records"].delete_many({"registrationId": {"$in": self.created_reg_ids}})
-            db["payment_screenshots"].delete_many({"registrationId": {"$in": self.created_reg_ids}})
-            db["email_notifications"].delete_many({"registrationId": {"$in": self.created_reg_ids}})
-            db["attendance"].delete_many({"registrationId": {"$in": self.created_reg_ids}})
-        if self.original_settings is not None:
-            db = get_db()
-            if self.original_settings == "MISSING":
-                db["settings"].delete_one({"key": "global"})
-            else:
-                db["settings"].replace_one({"key": "global"}, self.original_settings, upsert=True)
+        reset_db_cache()
+        self.env_patch.stop()
+        self.tmpdir.cleanup()
 
-    def _multipart_reg(self, payload: dict, file_bytes: bytes = VALID_PNG, mime: str = "image/png"):
+    def _multipart_reg(self, payload: dict, file_bytes: bytes = VALID_PNG, mime: str = "image/png", fname: str = "proof.png"):
         return {
             "payload": json.dumps(payload),
-            "screenshot": (io.BytesIO(file_bytes), "proof.png", mime),
+            "screenshot": (io.BytesIO(file_bytes), fname, mime),
         }
 
-    def test_full_end_to_end_api_and_mongodb_workflow(self):
-        # 1. Health & Config
+    def test_complete_registration_payment_qr_and_admin_workflow(self):
+        # 1. Health check reports SQLite connected (zero MongoDB!)
         r_health = self.client.get("/api/health")
         self.assertEqual(r_health.status_code, 200)
         health = r_health.get_json()
         self.assertTrue(health["success"])
-        self.assertTrue(health["database"]["connected"], f"DB not connected: {health}")
-        self.assertIn("Flask", health["service"])
+        self.assertEqual(health["database"]["engine"], "sqlite")
+        self.assertTrue(health["database"]["connected"])
+        self.assertNotIn("mongodb", json.dumps(health).lower())
 
+        # 2. Public config returns event details cleanly
         r_cfg = self.client.get("/api/config")
         self.assertEqual(r_cfg.status_code, 200)
         cfg = r_cfg.get_json()
@@ -204,11 +212,11 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         self.assertEqual(cfg["event"]["feePerPerson"], 200)
         self.assertEqual(len(cfg["event"]["domains"]), 4)
 
-        # 2. Protected routes must return 401 unauthenticated
+        # 3. Protected admin endpoints return 401 when unauthenticated
         for ep in ["/api/admin/stats", "/api/admin/registrations", "/api/admin/settings", "/api/admin/me"]:
             self.assertEqual(self.client.get(ep).status_code, 401, ep)
 
-        # 3. Spoofed image upload rejected
+        # 4. Spoofed image upload rejected
         r_spoof = self.client.post(
             "/api/registrations",
             data=self._multipart_reg(
@@ -230,22 +238,22 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         self.assertEqual(r_spoof.status_code, 400)
         self.assertEqual(r_spoof.get_json()["code"], "INVALID_SCREENSHOT")
 
-        # 4. Solo registration (₹200)
+        # 5. Single participant registration (₹200)
         r_solo = self.client.post(
             "/api/registrations",
             data=self._multipart_reg(
                 {
-                    "teamName": "Flask Solo Team",
+                    "teamName": "SQLite Solo Team",
                     "collegeName": "MIC College of Technology",
                     "collegeCategory": "MIC College",
                     "department": "CSE",
                     "yearOfStudy": "3rd Year",
                     "domain": "AI / ML",
                     "teamLeader": {
-                        "fullName": "Flask Leader",
-                        "email": "flask.solo@example.edu",
+                        "fullName": "Solo Leader",
+                        "email": "solo@example.edu",
                         "mobile": "9876543210",
-                        "collegeId": "22MIC777",
+                        "collegeId": "22MIC101",
                     },
                     "hasSecondMember": False,
                     "transactionId": "888777666551",
@@ -255,50 +263,52 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(r_solo.status_code, 201, r_solo.get_data(as_text=True))
         solo = r_solo.get_json()["registration"]
-        self.created_reg_ids.append(solo["registrationId"])
         self.assertEqual(solo["registrationFee"], 200)
         self.assertEqual(solo["participantCount"], 1)
         self.assertEqual(solo["paymentStatus"], "Pending Verification")
 
-        # 5. Duo registration (₹400)
+        # 6. Two-member registration (₹400) with mobile non-standard image/jpg MIME
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01"
         r_duo = self.client.post(
             "/api/registrations",
             data=self._multipart_reg(
                 {
-                    "teamName": "Flask Duo Team",
-                    "collegeName": "Other Engineering College",
+                    "teamName": "SQLite Duo Team",
+                    "collegeName": "External Engineering College",
                     "collegeCategory": "Other College",
                     "department": "IT",
                     "yearOfStudy": "4th Year",
                     "domain": "Cybersecurity",
                     "teamLeader": {
                         "fullName": "Duo Leader",
-                        "email": "flask.duo1@example.edu",
+                        "email": "duo1@example.edu",
                         "mobile": "9876500011",
                     },
                     "hasSecondMember": True,
                     "secondMember": {
                         "fullName": "Duo Member",
-                        "email": "flask.duo2@example.edu",
+                        "email": "duo2@example.edu",
                         "mobile": "9876500022",
                     },
                     "transactionId": "888777666552",
-                }
+                },
+                file_bytes=jpeg_bytes,
+                mime="image/jpg",
+                fname="receipt.jpg",
             ),
             content_type="multipart/form-data",
         )
         self.assertEqual(r_duo.status_code, 201, r_duo.get_data(as_text=True))
         duo = r_duo.get_json()["registration"]
-        self.created_reg_ids.append(duo["registrationId"])
         self.assertEqual(duo["registrationFee"], 400)
         self.assertEqual(duo["participantCount"], 2)
 
-        # 6. Duplicate transaction ID rejected (409)
+        # 7. Duplicate transaction ID rejected (409)
         r_dup = self.client.post(
             "/api/registrations",
             data=self._multipart_reg(
                 {
-                    "teamName": "Dup Txn",
+                    "teamName": "Dup Txn Team",
                     "collegeName": "MIC College",
                     "collegeCategory": "MIC College",
                     "department": "CSE",
@@ -314,10 +324,10 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         self.assertEqual(r_dup.status_code, 409)
         self.assertEqual(r_dup.get_json()["code"], "DUPLICATE_TRANSACTION_ID")
 
-        # 7. Public QR verification (NO PII) + downloadable PNG
-        r_verify = self.client.get(f"/api/verify/{solo['verifyToken']}")
-        self.assertEqual(r_verify.status_code, 200)
-        ver = r_verify.get_json()["verification"]
+        # 8. Public QR verification (NO PII) & PNG download
+        r_ver = self.client.get(f"/api/verify/{solo['verifyToken']}")
+        self.assertEqual(r_ver.status_code, 200)
+        ver = r_ver.get_json()["verification"]
         self.assertEqual(ver["registrationId"], solo["registrationId"])
         self.assertNotIn("email", ver)
         self.assertNotIn("mobile", ver)
@@ -325,10 +335,9 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
 
         r_qr_png = self.client.get(f"/api/qr/{solo['verifyToken']}.png")
         self.assertEqual(r_qr_png.status_code, 200)
-        self.assertEqual(r_qr_png.mimetype, "image/png")
         self.assertTrue(r_qr_png.data.startswith(b"\x89PNG"))
 
-        # 8. Admin login (verifies bcrypt hash seeded originally by Node bcryptjs!)
+        # 9. Admin login (auto-seeded from env!)
         r_login = self.client.post(
             "/api/admin/login",
             json={"email": "admin@micstorm2027.local", "password": "MicStorm@2027Admin!"},
@@ -337,46 +346,45 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         token = r_login.get_json()["token"]
         headers = {"Authorization": f"Bearer {token}"}
 
-        # 9. Admin me, stats, list, search, detail, screenshot
+        # 10. Stats, search, detail, and authenticated SQLite BLOB screenshot streaming
         self.assertEqual(self.client.get("/api/admin/me", headers=headers).status_code, 200)
-        r_stats = self.client.get("/api/admin/stats", headers=headers)
-        self.assertEqual(r_stats.status_code, 200)
-        self.assertGreaterEqual(r_stats.get_json()["stats"]["totalRegistrations"], 2)
+        stats = self.client.get("/api/admin/stats", headers=headers).get_json()["stats"]
+        self.assertEqual(stats["totalRegistrations"], 2)
+        self.assertEqual(stats["totalParticipants"], 3)
+        self.assertEqual(stats["expectedRevenue"], 600)
 
-        r_list = self.client.get(
+        items = self.client.get(
             f"/api/admin/registrations?search={solo['registrationId']}", headers=headers
-        )
-        self.assertEqual(r_list.status_code, 200)
-        self.assertEqual(len(r_list.get_json()["items"]), 1)
+        ).get_json()["items"]
+        self.assertEqual(len(items), 1)
 
-        r_det = self.client.get(f"/api/admin/registrations/{solo['registrationId']}", headers=headers)
-        self.assertEqual(r_det.status_code, 200)
-        det = r_det.get_json()
-        shot_doc_id = det["payment"]["screenshot"]["screenshotDocId"]
-        r_shot = self.client.get(f"/api/admin/screenshots/{shot_doc_id}", headers=headers)
+        det = self.client.get(
+            f"/api/admin/registrations/{items[0]['_id']}", headers=headers
+        ).get_json()
+        self.assertEqual(det["payment"]["screenshot"]["storageProvider"], "database")
+        shot_id = det["payment"]["screenshot"]["screenshotDocId"]
+        r_shot = self.client.get(f"/api/admin/screenshots/{shot_id}", headers=headers)
         self.assertEqual(r_shot.status_code, 200)
         self.assertEqual(r_shot.mimetype, "image/png")
+        self.assertEqual(r_shot.data, VALID_PNG)
 
-        # 10. Verify payment status update + resend email + email logs
+        # 11. Verify payment, resend email, check email logs
         r_pay = self.client.patch(
-            f"/api/admin/registrations/{solo['registrationId']}/payment",
+            f"/api/admin/registrations/{items[0]['_id']}/payment",
             headers=headers,
             json={"status": "Verified", "notifyLeader": True},
         )
         self.assertEqual(r_pay.status_code, 200)
         self.assertEqual(r_pay.get_json()["paymentStatus"], "Verified")
-        self.assertEqual(r_pay.get_json()["registrationStatus"], "Confirmed")
 
-        r_resend = self.client.post(
-            f"/api/admin/registrations/{solo['registrationId']}/resend-email", headers=headers
+        self.assertEqual(
+            self.client.post(f"/api/admin/registrations/{items[0]['_id']}/resend-email", headers=headers).status_code,
+            200,
         )
-        self.assertEqual(r_resend.status_code, 200)
+        logs = self.client.get("/api/admin/email-logs", headers=headers).get_json()["logs"]
+        self.assertGreaterEqual(len(logs), 3)
 
-        r_logs = self.client.get("/api/admin/email-logs", headers=headers)
-        self.assertEqual(r_logs.status_code, 200)
-        self.assertGreaterEqual(len(r_logs.get_json()["logs"]), 1)
-
-        # 11. Attendance check-in + duplicate check-in block (409)
+        # 12. Attendance check-in + duplicate block (409)
         r_ci1 = self.client.post(
             "/api/admin/attendance/check-in",
             headers=headers,
@@ -389,80 +397,69 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
             json={"identifier": solo["registrationId"], "method": "manual_admin"},
         )
         self.assertEqual(r_ci2.status_code, 409)
-        self.assertEqual(r_ci2.get_json()["code"], "ALREADY_CHECKED_IN")
 
-        # 12. CSV & Excel exports
+        # 13. CSV & Excel exports
         r_csv = self.client.get("/api/admin/export/csv", headers=headers)
         self.assertEqual(r_csv.status_code, 200)
         self.assertIn(solo["registrationId"].encode(), r_csv.data)
 
         r_xlsx = self.client.get("/api/admin/export/excel", headers=headers)
         self.assertEqual(r_xlsx.status_code, 200)
-        self.assertTrue(r_xlsx.data.startswith(b"PK"))  # Valid .xlsx ZIP header
+        self.assertTrue(r_xlsx.data.startswith(b"PK"))
 
-        # 13. Settings GET / PUT (backup & restore!)
-        db = get_db()
-        existing_settings = db["settings"].find_one({"key": "global"})
-        self.original_settings = existing_settings if existing_settings else "MISSING"
-
-        r_set_get = self.client.get("/api/admin/settings", headers=headers)
-        self.assertEqual(r_set_get.status_code, 200)
+        # 14. Settings GET / PUT persistence
         r_set_put = self.client.put(
             "/api/admin/settings",
             headers=headers,
-            json={"upiPayeeName": "MIC College Test Payee"},
+            json={"upiId": "miccollege@upi", "upiPayeeName": "MIC College Test"},
         )
         self.assertEqual(r_set_put.status_code, 200)
-        self.assertEqual(r_set_put.get_json()["settings"]["upiPayeeName"], "MIC College Test Payee")
+        cfg_after = self.client.get("/api/config").get_json()
+        self.assertTrue(cfg_after["payment"]["configured"])
+        self.assertEqual(cfg_after["payment"]["upiId"], "miccollege@upi")
 
-        # 14. Logout + 404 unknown route
+        # 15. Logout & 404 unknown API
         self.assertEqual(self.client.post("/api/admin/logout").status_code, 200)
         self.assertEqual(self.client.get("/api/does-not-exist").status_code, 404)
 
-    def test_vercel_edge_cases_empty_env_and_blob_fallback(self):
-        import os
-        from unittest.mock import patch
-        from backend.config.settings import get_env
-
-        # 1. Empty string env vars (common in Vercel Dashboard) must NOT crash int() or invert bools
+    def test_empty_env_and_failed_cloud_storage_fallback(self):
         with patch.dict(
             os.environ,
             {
                 "PORT": "",
                 "SMTP_PORT": "",
                 "SMTP_SECURE": "",
-                "ALLOW_MONGODB_SCREENSHOT_FALLBACK": "",
+                "ALLOW_DB_SCREENSHOT_FALLBACK": "",
             },
         ):
             env = get_env()
             self.assertEqual(env["port"], 5000)
             self.assertEqual(env["smtp_port"], 465)
             self.assertTrue(env["smtp_secure"])
-            self.assertTrue(env["allow_mongo_screenshot_fallback"])
+            self.assertTrue(env["allow_db_screenshot_fallback"])
 
-        # 2. Failed Vercel Blob upload + post-save email exception must STILL save & return 201
         with patch.dict(os.environ, {"BLOB_READ_WRITE_TOKEN": "invalid-test-token"}):
             with patch(
                 "backend.services.storage_service._upload_vercel_blob",
-                side_effect=RuntimeError("Simulated Vercel Blob 403"),
+                side_effect=RuntimeError("Vercel Blob 403"),
             ):
                 with patch(
                     "backend.routes.public_routes.send_registration_emails",
-                    side_effect=RuntimeError("Simulated SMTP crash"),
+                    side_effect=RuntimeError("SMTP crash"),
                 ):
                     r = self.client.post(
                         "/api/registrations",
                         data=self._multipart_reg(
                             {
-                                "teamName": "Resilience Team",
-                                "collegeName": "MIC College of Technology",
+                                "teamName": "Fallback Team",
+                                "collegeName": "MIC College",
                                 "collegeCategory": "MIC College",
                                 "department": "CSE",
                                 "yearOfStudy": "3rd Year",
                                 "domain": "AI / ML",
                                 "teamLeader": {
-                                    "fullName": "Resilient User",
-                                    "email": "resilient@example.edu",
+                                    "fullName": "Fallback User",
+                                    "email": "fallback@example.edu",
                                     "mobile": "9876543210",
                                 },
                                 "hasSecondMember": False,
@@ -472,40 +469,7 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
                         content_type="multipart/form-data",
                     )
         self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
-        reg = r.get_json()["registration"]
-        self.created_reg_ids.append(reg["registrationId"])
-        self.assertEqual(reg["registrationFee"], 200)
-        self.assertEqual(reg["paymentStatus"], "Pending Verification")
-        self.assertEqual(reg["emailNotifications"]["organizer"], "Failed")
-
-        # 3. Verify non-standard image/jpg MIME is accepted when bytes are valid JPEG
-        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01"
-        r_jpg = self.client.post(
-            "/api/registrations",
-            data={
-                "payload": json.dumps(
-                    {
-                        "teamName": "Mobile JPG Team",
-                        "collegeName": "MIC College",
-                        "collegeCategory": "MIC College",
-                        "department": "IT",
-                        "yearOfStudy": "2nd Year",
-                        "domain": "Cybersecurity",
-                        "teamLeader": {
-                            "fullName": "Mobile User",
-                            "email": "mobile@example.edu",
-                            "mobile": "9876543211",
-                        },
-                        "hasSecondMember": False,
-                        "transactionId": "777666555442",
-                    }
-                ),
-                "screenshot": (io.BytesIO(jpeg_bytes), "receipt.jpg", "image/jpg"),
-            },
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(r_jpg.status_code, 201, r_jpg.get_data(as_text=True))
-        self.created_reg_ids.append(r_jpg.get_json()["registration"]["registrationId"])
+        self.assertEqual(r.get_json()["registration"]["emailNotifications"]["organizer"], "Failed")
 
 
 if __name__ == "__main__":

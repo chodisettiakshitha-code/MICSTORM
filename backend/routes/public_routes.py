@@ -4,11 +4,15 @@ import json
 import logging
 import sys
 from flask import Blueprint, jsonify, request, send_file
-from pymongo.errors import DuplicateKeyError
 
-from backend.config.database import DatabaseError, get_db, get_db_status
+from backend.config.database import DatabaseError, UniqueConstraintError, get_db, get_db_status
 from backend.config.settings import DEFAULT_UPI_INSTRUCTIONS, EVENT_CONSTANTS, get_env
-from backend.models.collections import iso_utc, utc_now
+from backend.models.helpers import (
+    new_id,
+    registration_row_to_api,
+    settings_row_to_api,
+    utc_now_iso,
+)
 from backend.services.email_service import send_registration_emails
 from backend.services.payment_service import (
     check_duplicate_transaction_id,
@@ -18,6 +22,7 @@ from backend.services.qr_service import create_registration_qr, render_qr_png_by
 from backend.services.registration_id_service import generate_registration_id
 from backend.services.storage_service import (
     StorageError,
+    normalize_image_mime,
     store_payment_screenshot,
     validate_screenshot_bytes,
 )
@@ -50,9 +55,9 @@ def _get_effective_settings() -> dict:
     env = get_env()
     try:
         db = get_db()
-        doc = db["settings"].find_one({"key": "global"})
-        if doc:
-            return doc
+        row = db.fetch_one("SELECT * FROM settings WHERE key = ?", ("global",))
+        if row:
+            return settings_row_to_api(row) or _default_settings(env)
     except DatabaseError:
         pass
     except Exception as err:
@@ -63,18 +68,14 @@ def _get_effective_settings() -> dict:
 @public_bp.get("/health")
 def health():
     env = get_env()
-    db_status, db_connected = get_db_status()
+    db_info = get_db_status()
     return jsonify(
         {
             "success": True,
             "service": "MIC STORM 2027 API (Python Flask)",
             "runtime": f"Python {sys.version.split()[0]}",
             "environment": "vercel-serverless" if env["is_vercel"] else env["env_name"],
-            "database": {
-                "configured": bool(env["mongodb_uri"]),
-                "status": db_status,
-                "connected": db_connected,
-            },
+            "database": db_info,
             "email": {
                 "configured": bool(
                     (env["smtp_host"] and env["smtp_user"] and env["smtp_pass"])
@@ -89,9 +90,9 @@ def health():
                     and env["cloudinary_api_key"]
                     and env["cloudinary_api_secret"]
                 ),
-                "mongoFallback": env["allow_mongo_screenshot_fallback"],
+                "databaseFallback": env["allow_db_screenshot_fallback"],
             },
-            "timestamp": iso_utc(utc_now()),
+            "timestamp": utc_now_iso(),
         }
     )
 
@@ -166,7 +167,6 @@ def create_registration():
             403,
         )
 
-    # Support multipart/form-data (`payload` JSON + `screenshot`) OR direct JSON body
     raw_payload = None
     if "payload" in request.form:
         try:
@@ -181,7 +181,7 @@ def create_registration():
     else:
         raw_payload = request.form.to_dict() if request.form else None
 
-    # 1. Strict field validation + server-authoritative fee calculation
+    # 1. Strict validation + server-authoritative fee calculation (₹200 solo / ₹400 duo)
     ok, validation_result = validate_registration_payload(raw_payload)
     if not ok:
         errors = validation_result
@@ -199,7 +199,7 @@ def create_registration():
 
     data = validation_result
 
-    # 2. Payment transaction ID format check + optional gateway verification
+    # 2. Validate transaction ID format & optional gateway verification
     payment_check = verify_payment_with_provider(
         transaction_id=data["transactionId"],
         expected_amount=data["registrationFee"],
@@ -218,7 +218,7 @@ def create_registration():
             400,
         )
 
-    # 3. Duplicate transaction ID check before uploading or inserting
+    # 3. Duplicate transaction ID check
     if check_duplicate_transaction_id(db, data["transactionId"]):
         return (
             jsonify(
@@ -231,7 +231,7 @@ def create_registration():
             409,
         )
 
-    # 4. Read & validate payment screenshot (required unless verified directly via gateway API)
+    # 4. Read & validate payment screenshot
     uploaded_file = request.files.get("screenshot")
     file_bytes: bytes | None = None
     file_mime = ""
@@ -249,7 +249,7 @@ def create_registration():
                 ),
                 413,
             )
-        file_mime = (uploaded_file.mimetype or "").lower()
+        file_mime = normalize_image_mime(uploaded_file.mimetype or "", file_bytes)
         file_name = uploaded_file.filename
 
     needs_screenshot = payment_check["status"] != "Verified"
@@ -277,7 +277,7 @@ def create_registration():
 
     qr_bundle = create_registration_qr(registration_id, base_url)
 
-    # 6. Persist payment screenshot (cloud storage or MongoDB fallback, never local disk)
+    # 6. Persist payment screenshot (Vercel Blob / Cloudinary / DB BLOB fallback)
     screenshot_meta = {
         "storageProvider": "none",
         "url": "",
@@ -303,18 +303,20 @@ def create_registration():
                 s_err.status_code,
             )
         except Exception as store_err:
-            logger.exception("Unexpected screenshot storage error for %s: %s", registration_id, store_err)
+            logger.exception("Screenshot storage error for %s: %s", registration_id, store_err)
             return (
                 jsonify(
                     {
                         "success": False,
                         "code": "STORAGE_ERROR",
-                        "message": "Failed to save payment screenshot. Please try a smaller PNG/JPG image or contact the organizers.",
+                        "message": "Failed to save payment screenshot. Please try a smaller PNG/JPG image.",
                     }
                 ),
                 502,
             )
 
+    reg_pk = new_id()
+    pay_pk = new_id()
     reg_status = (
         "Confirmed" if payment_check["status"] == "Verified" else "Pending Payment Verification"
     )
@@ -324,71 +326,108 @@ def create_registration():
         if ip_raw
         else ""
     )
+    now = utc_now_iso()
+    leader = data["teamLeader"]
+    second = data["secondMember"]
 
-    now = utc_now()
-    reg_doc = {
-        "registrationId": registration_id,
-        "teamName": data["teamName"],
-        "collegeName": data["collegeName"],
-        "collegeCategory": data["collegeCategory"],
-        "department": data["department"],
-        "yearOfStudy": data["yearOfStudy"],
-        "domain": data["domain"],
-        "teamLeader": data["teamLeader"],
-        "hasSecondMember": data["hasSecondMember"],
-        "secondMember": data["secondMember"],
-        "participantCount": data["participantCount"],
-        "registrationFee": data["registrationFee"],
-        "currency": data["currency"],
-        "transactionId": data["transactionId"],
-        "paymentStatus": payment_check["status"],
-        "registrationStatus": reg_status,
-        "qrTokenHash": qr_bundle["tokenHash"],
-        "qrTokenPreview": qr_bundle["token"],
-        "qrCodeDataUrl": qr_bundle["qrCodeDataUrl"],
-        "emailDeliveryStatus": {
-            "organizer": {"status": "Pending", "sentAt": None, "lastError": ""},
-            "leader": {"status": "Pending", "sentAt": None, "lastError": ""},
-        },
-        "sourceIpHash": ip_hash,
-        "notes": "",
-        "createdAt": now,
-        "updatedAt": now,
-    }
-
-    inserted_id = None
     try:
-        res = db["registrations"].insert_one(reg_doc)
-        inserted_id = res.inserted_id
-        reg_doc["_id"] = inserted_id
-
-        db["payment_records"].insert_one(
-            {
-                "registration": inserted_id,
-                "registrationId": registration_id,
-                "transactionId": data["transactionId"],
-                "provider": payment_check["provider"],
-                "expectedAmount": data["registrationFee"],
-                "verifiedAmount": payment_check["verifiedAmount"],
-                "currency": data["currency"],
-                "status": payment_check["status"],
-                "verificationMethod": payment_check["verificationMethod"],
-                "providerResponseSummary": payment_check["summary"],
-                "screenshot": screenshot_meta,
-                "reviewedBy": None,
-                "reviewedByEmail": "",
-                "reviewedAt": None,
-                "rejectionReason": "",
-                "createdAt": now,
-                "updatedAt": now,
-            }
+        db.execute(
+            """
+            INSERT INTO registrations (
+                id, registration_id, team_name, college_name, college_category,
+                department, year_of_study, domain,
+                leader_full_name, leader_email, leader_mobile, leader_college_id,
+                has_second_member, second_full_name, second_email, second_mobile, second_college_id,
+                participant_count, registration_fee, currency, transaction_id,
+                payment_status, registration_status,
+                qr_token_hash, qr_token_preview, qr_code_data_url,
+                source_ip_hash, notes, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                reg_pk,
+                registration_id,
+                data["teamName"],
+                data["collegeName"],
+                data["collegeCategory"],
+                data["department"],
+                data["yearOfStudy"],
+                data["domain"],
+                leader["fullName"],
+                leader["email"],
+                leader["mobile"],
+                leader["collegeId"],
+                1 if data["hasSecondMember"] else 0,
+                second["fullName"] if second else None,
+                second["email"] if second else None,
+                second["mobile"] if second else None,
+                second["collegeId"] if second else None,
+                data["participantCount"],
+                data["registrationFee"],
+                data["currency"],
+                data["transactionId"],
+                payment_check["status"],
+                reg_status,
+                qr_bundle["tokenHash"],
+                qr_bundle["token"],
+                qr_bundle["qrCodeDataUrl"],
+                ip_hash,
+                "",
+                now,
+                now,
+            ),
         )
-    except DuplicateKeyError as dup_err:
-        if inserted_id is not None:
-            db["registrations"].delete_one({"_id": inserted_id})
+
+        db.execute(
+            """
+            INSERT INTO payment_records (
+                id, registration_pk, registration_id, transaction_id, provider,
+                expected_amount, verified_amount, currency, status, verification_method,
+                provider_response_summary,
+                screenshot_storage_provider, screenshot_url, screenshot_public_id,
+                screenshot_mime_type, screenshot_size_bytes, screenshot_original_name, screenshot_doc_id,
+                reviewed_by, reviewed_by_email, reviewed_at, rejection_reason,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pay_pk,
+                reg_pk,
+                registration_id,
+                data["transactionId"],
+                payment_check["provider"],
+                data["registrationFee"],
+                payment_check["verifiedAmount"],
+                data["currency"],
+                payment_check["status"],
+                payment_check["verificationMethod"],
+                payment_check["summary"],
+                screenshot_meta["storageProvider"],
+                screenshot_meta["url"],
+                screenshot_meta["publicId"],
+                screenshot_meta["mimeType"],
+                screenshot_meta["sizeBytes"],
+                screenshot_meta["originalName"],
+                screenshot_meta["screenshotDocId"],
+                None,
+                "",
+                None,
+                "",
+                now,
+                now,
+            ),
+        )
+    except UniqueConstraintError as dup_err:
+        try:
+            db.execute("DELETE FROM registrations WHERE id = ?", (reg_pk,))
+        except Exception:
+            pass
         if screenshot_meta.get("screenshotDocId"):
-            db["payment_screenshots"].delete_one({"_id": screenshot_meta["screenshotDocId"]})
-        if "transactionId" in str(dup_err):
+            try:
+                db.execute("DELETE FROM payment_screenshots WHERE id = ?", (screenshot_meta["screenshotDocId"],))
+            except Exception:
+                pass
+        if "transaction_id" in str(dup_err).lower():
             return (
                 jsonify(
                     {
@@ -410,15 +449,13 @@ def create_registration():
             409,
         )
     except Exception as db_write_err:
-        # Clean up partial records so user can safely retry without hitting duplicate keys
-        if inserted_id is not None:
-            try:
-                db["registrations"].delete_one({"_id": inserted_id})
-            except Exception:
-                pass
+        try:
+            db.execute("DELETE FROM registrations WHERE id = ?", (reg_pk,))
+        except Exception:
+            pass
         if screenshot_meta.get("screenshotDocId"):
             try:
-                db["payment_screenshots"].delete_one({"_id": screenshot_meta["screenshotDocId"]})
+                db.execute("DELETE FROM payment_screenshots WHERE id = ?", (screenshot_meta["screenshotDocId"],))
             except Exception:
                 pass
         logger.exception("Database write failed for %s: %s", registration_id, db_write_err)
@@ -427,17 +464,20 @@ def create_registration():
                 {
                     "success": False,
                     "code": "DB_WRITE_FAILED",
-                    "message": "Unable to save your registration and payment details to the database. Please try again in a moment.",
+                    "message": "Unable to save registration and payment details. Please try again.",
                 }
             ),
             503,
         )
 
-    # 7. Trigger organizer + leader emails AFTER DB save (never loses registration or crashes on email failure)
+    reg_row = db.fetch_one("SELECT * FROM registrations WHERE id = ?", (reg_pk,))
+    reg_api = registration_row_to_api(reg_row, include_qr_token=True)
+
+    # 7. Trigger organizer + leader emails AFTER DB save
     try:
         email_results = send_registration_emails(
             db=db,
-            registration=reg_doc,
+            registration=reg_api,
             verify_url=qr_bundle["verifyUrl"],
             organizer_email_override=settings.get("organizerNotificationEmail")
             or env["organizer_notification_email"],
@@ -449,7 +489,7 @@ def create_registration():
             "leader": {"status": "Failed", "error": str(email_err)[:300]},
         }
 
-    txn = reg_doc["transactionId"]
+    txn = data["transactionId"]
     masked_txn = f"{'*' * max(0, len(txn) - 4)}{txn[-4:]}" if len(txn) > 4 else "****"
 
     return (
@@ -462,28 +502,26 @@ def create_registration():
                     else "Registration saved! Your payment is queued for verification."
                 ),
                 "registration": {
-                    "registrationId": reg_doc["registrationId"],
-                    "teamName": reg_doc["teamName"],
-                    "collegeName": reg_doc["collegeName"],
-                    "collegeCategory": reg_doc["collegeCategory"],
-                    "department": reg_doc["department"],
-                    "yearOfStudy": reg_doc["yearOfStudy"],
-                    "domain": reg_doc["domain"],
-                    "teamLeaderName": reg_doc["teamLeader"]["fullName"],
-                    "secondMemberName": (
-                        reg_doc["secondMember"]["fullName"] if reg_doc["secondMember"] else None
-                    ),
-                    "hasSecondMember": reg_doc["hasSecondMember"],
-                    "participantCount": reg_doc["participantCount"],
-                    "registrationFee": reg_doc["registrationFee"],
-                    "currency": reg_doc["currency"],
+                    "registrationId": registration_id,
+                    "teamName": data["teamName"],
+                    "collegeName": data["collegeName"],
+                    "collegeCategory": data["collegeCategory"],
+                    "department": data["department"],
+                    "yearOfStudy": data["yearOfStudy"],
+                    "domain": data["domain"],
+                    "teamLeaderName": leader["fullName"],
+                    "secondMemberName": second["fullName"] if second else None,
+                    "hasSecondMember": data["hasSecondMember"],
+                    "participantCount": data["participantCount"],
+                    "registrationFee": data["registrationFee"],
+                    "currency": data["currency"],
                     "transactionIdMasked": masked_txn,
-                    "paymentStatus": reg_doc["paymentStatus"],
-                    "registrationStatus": reg_doc["registrationStatus"],
+                    "paymentStatus": payment_check["status"],
+                    "registrationStatus": reg_status,
                     "qrCodeDataUrl": qr_bundle["qrCodeDataUrl"],
                     "verifyToken": qr_bundle["token"],
                     "verifyUrl": qr_bundle["verifyUrl"],
-                    "createdAt": iso_utc(reg_doc["createdAt"]),
+                    "createdAt": now,
                     "emailNotifications": {
                         "organizer": email_results["organizer"]["status"],
                         "leader": email_results["leader"]["status"],
@@ -508,20 +546,15 @@ def verify_qr(token: str):
         return jsonify({"success": False, "message": "Invalid verification token format."}), 400
 
     db = get_db()
-    reg = db["registrations"].find_one(
-        {"qrTokenHash": hash_qr_token(clean)},
-        {
-            "registrationId": 1,
-            "teamName": 1,
-            "teamLeader.fullName": 1,
-            "secondMember.fullName": 1,
-            "hasSecondMember": 1,
-            "domain": 1,
-            "participantCount": 1,
-            "registrationStatus": 1,
-            "paymentStatus": 1,
-            "createdAt": 1,
-        },
+    reg = db.fetch_one(
+        """
+        SELECT id, registration_id, team_name, leader_full_name, second_full_name,
+               has_second_member, domain, participant_count, registration_status,
+               payment_status, created_at
+        FROM registrations
+        WHERE qr_token_hash = ?
+        """,
+        (hash_qr_token(clean),),
     )
     if not reg:
         return (
@@ -534,29 +567,27 @@ def verify_qr(token: str):
             404,
         )
 
-    attendance = db["attendance"].find_one({"registration": reg["_id"]}, {"checkedInAt": 1})
+    attendance = db.fetch_one(
+        "SELECT checked_in_at FROM attendance WHERE registration_pk = ?",
+        (reg["id"],),
+    )
 
-    # Public endpoint NEVER exposes email, mobile, collegeId, transactionId, or screenshot!
     return jsonify(
         {
             "success": True,
             "verification": {
                 "valid": True,
-                "registrationId": reg["registrationId"],
-                "teamName": reg["teamName"],
-                "teamLeaderName": (reg.get("teamLeader") or {}).get("fullName", ""),
-                "secondMemberName": (
-                    (reg.get("secondMember") or {}).get("fullName")
-                    if reg.get("hasSecondMember")
-                    else None
-                ),
+                "registrationId": reg["registration_id"],
+                "teamName": reg["team_name"],
+                "teamLeaderName": reg["leader_full_name"],
+                "secondMemberName": reg["second_full_name"] if reg["has_second_member"] else None,
                 "domain": reg["domain"],
-                "participantCount": reg["participantCount"],
-                "registrationStatus": reg["registrationStatus"],
-                "paymentStatus": reg["paymentStatus"],
+                "participantCount": int(reg["participant_count"]),
+                "registrationStatus": reg["registration_status"],
+                "paymentStatus": reg["payment_status"],
                 "checkedIn": bool(attendance),
-                "checkedInAt": iso_utc(attendance.get("checkedInAt")) if attendance else None,
-                "registeredAt": iso_utc(reg.get("createdAt")),
+                "checkedInAt": attendance.get("checked_in_at") if attendance else None,
+                "registeredAt": reg["created_at"],
             },
         }
     )
@@ -575,7 +606,10 @@ def download_qr_png(token: str):
         return ("Invalid QR token", 400)
 
     db = get_db()
-    reg = db["registrations"].find_one({"qrTokenHash": hash_qr_token(clean)}, {"registrationId": 1})
+    reg = db.fetch_one(
+        "SELECT registration_id FROM registrations WHERE qr_token_hash = ?",
+        (hash_qr_token(clean),),
+    )
     if not reg:
         return ("QR code not found", 404)
 
@@ -586,7 +620,7 @@ def download_qr_png(token: str):
         io.BytesIO(png_bytes),
         mimetype="image/png",
         as_attachment=True,
-        download_name=f"{reg['registrationId']}-QR.png",
+        download_name=f"{reg['registration_id']}-QR.png",
     )
     resp.headers["Cache-Control"] = "private, max-age=3600"
     return resp

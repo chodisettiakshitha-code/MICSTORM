@@ -3,7 +3,7 @@ from flask import Blueprint, g, jsonify, make_response, request
 from backend.config.database import get_db
 from backend.config.settings import get_env
 from backend.middleware.auth import require_admin_auth
-from backend.models.collections import iso_utc, utc_now
+from backend.models.helpers import new_id, utc_now_iso
 from backend.utils.rate_limit import rate_limit
 from backend.utils.security import hash_password, safe_compare, sign_admin_token, verify_password
 from backend.utils.validation import EMAIL_RX
@@ -40,28 +40,31 @@ def login():
         return jsonify({"success": False, "message": "Valid email and password are required."}), 400
 
     db = get_db()
-    admin = db["admin_users"].find_one({"email": email})
-    if not admin or not admin.get("isActive", True):
+    admin = db.fetch_one("SELECT * FROM admin_users WHERE email = ?", (email,))
+    if not admin or not admin.get("is_active"):
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 
-    if not verify_password(password, admin.get("passwordHash", "")):
+    if not verify_password(password, admin.get("password_hash", "")):
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 
-    now = utc_now()
-    db["admin_users"].update_one({"_id": admin["_id"]}, {"$set": {"lastLoginAt": now, "updatedAt": now}})
+    now = utc_now_iso()
+    db.execute(
+        "UPDATE admin_users SET last_login_at = ?, updated_at = ? WHERE id = ?",
+        (now, now, admin["id"]),
+    )
 
-    token = sign_admin_token(admin)
+    token = sign_admin_token({"_id": admin["id"], "email": admin["email"], "role": admin["role"], "name": admin["name"]})
     resp = make_response(
         jsonify(
             {
                 "success": True,
                 "token": token,
                 "admin": {
-                    "id": str(admin["_id"]),
+                    "id": admin["id"],
                     "name": admin["name"],
                     "email": admin["email"],
                     "role": admin["role"],
-                    "lastLoginAt": iso_utc(now),
+                    "lastLoginAt": now,
                 },
             }
         )
@@ -108,7 +111,8 @@ def bootstrap():
         return jsonify({"success": False, "message": "Bootstrap disabled or invalid setup key."}), 403
 
     db = get_db()
-    if db["admin_users"].count_documents({}) > 0:
+    row = db.fetch_one("SELECT COUNT(*) AS cnt FROM admin_users")
+    if row and int(row["cnt"]) > 0:
         return (
             jsonify(
                 {
@@ -133,24 +137,21 @@ def bootstrap():
             400,
         )
 
-    now = utc_now()
-    doc = {
-        "name": name,
-        "email": email,
-        "passwordHash": hash_password(password),
-        "role": "super_admin",
-        "isActive": True,
-        "lastLoginAt": None,
-        "createdAt": now,
-        "updatedAt": now,
-    }
-    res = db["admin_users"].insert_one(doc)
+    admin_id = new_id()
+    now = utc_now_iso()
+    db.execute(
+        """
+        INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, NULL, ?, ?)
+        """,
+        (admin_id, name, email, hash_password(password), "super_admin", now, now),
+    )
     return (
         jsonify(
             {
                 "success": True,
                 "message": "Super admin account created.",
-                "admin": {"id": str(res.inserted_id), "name": name, "email": email, "role": "super_admin"},
+                "admin": {"id": admin_id, "name": name, "email": email, "role": "super_admin"},
             }
         ),
         201,

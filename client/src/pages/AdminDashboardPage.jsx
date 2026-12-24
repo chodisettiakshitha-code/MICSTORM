@@ -159,9 +159,12 @@ export default function AdminDashboardPage({ admin, eventInfo = DEFAULT_EVENT_IN
       const res = await api.getRegistrationDetail(regId);
       setDetailModal(res);
 
-      // Load screenshot securely if stored in MongoDB
+      // Load screenshot securely if stored in backend database
       const shot = res.payment?.screenshot;
-      if (shot?.storageProvider === 'mongodb' && shot.screenshotDocId) {
+      if (
+        ['database', 'sqlite', 'postgres'].includes(shot?.storageProvider) &&
+        shot.screenshotDocId
+      ) {
         const blob = await api.fetchScreenshotBlob(shot.screenshotDocId);
         setScreenshotUrl(URL.createObjectURL(blob));
       } else if (shot?.url && /^https?:\/\//.test(shot.url)) {

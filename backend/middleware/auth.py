@@ -3,7 +3,6 @@ import jwt
 from flask import g, jsonify, request
 
 from backend.config.database import get_db
-from backend.models.collections import parse_object_id
 from backend.utils.security import verify_admin_token
 
 
@@ -46,13 +45,16 @@ def require_admin_auth(fn):
         except RuntimeError as cfg_err:
             return jsonify({"success": False, "message": str(cfg_err)}), 503
 
-        admin_oid = parse_object_id(payload.get("sub"))
-        if not admin_oid:
+        admin_id = str(payload.get("sub") or "").strip()
+        if not admin_id:
             return jsonify({"success": False, "message": "Invalid admin token subject."}), 401
 
         db = get_db()
-        admin = db["admin_users"].find_one({"_id": admin_oid})
-        if not admin or not admin.get("isActive", True):
+        admin = db.fetch_one(
+            "SELECT id, name, email, role, is_active FROM admin_users WHERE id = ?",
+            (admin_id,),
+        )
+        if not admin or not admin.get("is_active"):
             return (
                 jsonify(
                     {
@@ -64,7 +66,7 @@ def require_admin_auth(fn):
             )
 
         g.admin = {
-            "id": str(admin["_id"]),
+            "id": admin["id"],
             "name": admin["name"],
             "email": admin["email"],
             "role": admin["role"],

@@ -5,20 +5,56 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
-from pymongo.errors import DuplicateKeyError, PyMongoError
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
-from backend.config.database import DatabaseError, reset_db_cache
+from backend.config.database import (
+    DatabaseError,
+    UniqueConstraintError,
+    init_db,
+    reset_db_cache,
+)
 from backend.config.settings import ROOT_DIR, get_env, missing_production_secrets
+from backend.models.helpers import new_id, utc_now_iso
 from backend.routes.admin_auth_routes import admin_auth_bp
 from backend.routes.admin_routes import admin_bp
 from backend.routes.public_routes import public_bp
+from backend.utils.security import hash_password
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("micstorm.app")
+
+
+def _auto_init_database_and_admin() -> None:
+    """Create SQLite/Postgres tables automatically on startup and optionally seed env-configured admin."""
+    env = get_env()
+    try:
+        db = init_db()
+        if env["admin_default_email"] and env["admin_default_password"] and len(env["admin_default_password"]) >= 10:
+            existing = db.fetch_one(
+                "SELECT id FROM admin_users WHERE email = ?", (env["admin_default_email"],)
+            )
+            if not existing:
+                now = utc_now_iso()
+                db.execute(
+                    """
+                    INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+                    """,
+                    (
+                        new_id(),
+                        env["admin_default_name"],
+                        env["admin_default_email"],
+                        hash_password(env["admin_default_password"]),
+                        now,
+                        now,
+                    ),
+                )
+                logger.info("Seeded initial super_admin user '%s' from environment.", env["admin_default_email"])
+    except Exception as err:
+        logger.warning("Database startup initialization warning: %s", err)
 
 
 def create_app() -> Flask:
@@ -48,6 +84,8 @@ def create_app() -> Flask:
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     )
 
+    _auto_init_database_and_admin()
+
     @app.after_request
     def set_security_headers(response):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -72,7 +110,6 @@ def create_app() -> Flask:
     @app.route("/", defaults={"path": ""})
     @app.route("/<path:path>")
     def serve_frontend(path: str):
-        # Keep unknown /api/* paths as clean JSON 404 errors
         if path == "api" or path.startswith("api/"):
             return jsonify({"success": False, "message": "API endpoint not found."}), 404
 
@@ -92,18 +129,17 @@ def create_app() -> Flask:
             }
         )
 
-    # Structured error handlers
     @app.errorhandler(DatabaseError)
     def handle_db_error(err: DatabaseError):
+        reset_db_cache()
         return (
             jsonify({"success": False, "code": err.code, "message": err.message}),
             err.status_code,
         )
 
-    @app.errorhandler(DuplicateKeyError)
-    def handle_duplicate_key(err: DuplicateKeyError):
-        msg = str(err)
-        if "transactionId" in msg:
+    @app.errorhandler(UniqueConstraintError)
+    def handle_unique_error(err: UniqueConstraintError):
+        if "transaction_id" in str(err).lower():
             return (
                 jsonify(
                     {
@@ -123,21 +159,6 @@ def create_app() -> Flask:
                 }
             ),
             409,
-        )
-
-    @app.errorhandler(PyMongoError)
-    def handle_pymongo_error(err: PyMongoError):
-        logger.error("Unhandled MongoDB error (%s): %s", type(err).__name__, err)
-        reset_db_cache()
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "code": "DB_ERROR",
-                    "message": "A database connection error occurred. Please try again in a moment.",
-                }
-            ),
-            503,
         )
 
     @app.errorhandler(RequestEntityTooLarge)

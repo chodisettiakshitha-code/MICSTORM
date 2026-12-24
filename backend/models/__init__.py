@@ -1,1 +1,1 @@
-"""MongoDB collection helpers and serialization."""
+"""SQLite / PostgreSQL database helpers and row mappers."""

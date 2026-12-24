@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "MIC STORM 2027 - Official Hackathon Registration Platform (React/Vite + Python Flask + MongoDB Atlas)",
+  "description": "MIC STORM 2027 - Official Hackathon Registration Platform (React/Vite + Python Flask + SQLite/Postgres)",
   "workspaces": [
     "client"
   ],
