@@ -471,6 +471,77 @@ class FlaskSqliteEndToEndTests(unittest.TestCase):
         self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
         self.assertEqual(r.get_json()["registration"]["emailNotifications"]["organizer"], "Failed")
 
+    def test_single_admin_enforcement_and_bcrypt_hash_env(self):
+        # Generate a bcrypt hash (zero plaintext password in env!)
+        test_pw = "TestOnlyBcrypt#9876"
+        pw_hash = hash_password(test_pw)
+        self.assertTrue(pw_hash.startswith("$2"))
+
+        with patch.dict(
+            os.environ,
+            {
+                "ADMIN_DEFAULT_EMAIL": "chodisettiakshitha@gmail.com",
+                "ADMIN_DEFAULT_PASSWORD": "",
+                "ADMIN_PASSWORD_HASH": pw_hash,
+            },
+        ):
+            reset_db_cache()
+            from backend.app import create_app
+
+            single_app = create_app()
+            client = single_app.test_client()
+
+            # Verify old admin@micstorm2027.local is deactivated and rejected
+            r_old = client.post(
+                "/api/admin/login",
+                json={"email": "admin@micstorm2027.local", "password": "MicStorm@2027Admin!"},
+            )
+            self.assertEqual(r_old.status_code, 401)
+
+            # Manually insert an unauthorized active admin row directly in DB — MUST still be blocked!
+            db = get_db()
+            db.execute(
+                """
+                INSERT INTO admin_users (id, name, email, password_hash, role, is_active, created_at, updated_at)
+                VALUES ('intruder-1', 'Intruder', 'intruder@example.com', ?, 'super_admin', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                """,
+                (pw_hash,),
+            )
+            r_intruder = client.post(
+                "/api/admin/login",
+                json={"email": "intruder@example.com", "password": test_pw},
+            )
+            self.assertEqual(r_intruder.status_code, 401)
+
+            # Verify stored password in DB is bcrypt hash, NEVER plain text
+            row = db.fetch_one(
+                "SELECT password_hash, is_active FROM admin_users WHERE email = ?",
+                ("chodisettiakshitha@gmail.com",),
+            )
+            self.assertIsNotNone(row)
+            self.assertEqual(row["is_active"], 1)
+            self.assertTrue(row["password_hash"].startswith("$2"))
+            self.assertNotEqual(row["password_hash"], test_pw)
+
+            # Authorized single admin email + matching password succeeds
+            r_ok = client.post(
+                "/api/admin/login",
+                json={"email": "chodisettiakshitha@gmail.com", "password": test_pw},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+            token = r_ok.get_json()["token"]
+            self.assertEqual(
+                client.get("/api/admin/me", headers={"Authorization": f"Bearer {token}"}).status_code,
+                200,
+            )
+
+            # Wrong password rejected
+            r_bad_pw = client.post(
+                "/api/admin/login",
+                json={"email": "chodisettiakshitha@gmail.com", "password": "WrongPassword123!"},
+            )
+            self.assertEqual(r_bad_pw.status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

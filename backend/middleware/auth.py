@@ -3,7 +3,8 @@ import jwt
 from flask import g, jsonify, request
 
 from backend.config.database import get_db
-from backend.utils.security import verify_admin_token
+from backend.config.settings import get_env
+from backend.utils.security import safe_compare, verify_admin_token
 
 
 def extract_token() -> str | None:
@@ -63,6 +64,19 @@ def require_admin_auth(fn):
                     }
                 ),
                 401,
+            )
+
+        # Enforce single authorized admin email when ADMIN_DEFAULT_EMAIL is configured
+        allowed_email = get_env()["admin_default_email"]
+        if allowed_email and not safe_compare(str(admin["email"]).lower(), allowed_email):
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "message": "This account is not authorized to access the Admin Dashboard.",
+                    }
+                ),
+                403,
             )
 
         g.admin = {

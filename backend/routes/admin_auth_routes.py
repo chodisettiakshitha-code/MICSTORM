@@ -39,8 +39,13 @@ def login():
     if not EMAIL_RX.match(email) or len(password) < 6:
         return jsonify({"success": False, "message": "Valid email and password are required."}), 400
 
+    env = get_env()
+    # Enforce single authorized admin account (generic 401 prevents account enumeration)
+    if env["admin_default_email"] and not safe_compare(email, env["admin_default_email"]):
+        return jsonify({"success": False, "message": "Invalid email or password."}), 401
+
     db = get_db()
-    admin = db.fetch_one("SELECT * FROM admin_users WHERE email = ?", (email,))
+    admin = db.fetch_one("SELECT * FROM admin_users WHERE LOWER(email) = ?", (email,))
     if not admin or not admin.get("is_active"):
         return jsonify({"success": False, "message": "Invalid email or password."}), 401
 

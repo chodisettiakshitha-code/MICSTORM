@@ -18,7 +18,7 @@ from backend.models.helpers import new_id, utc_now_iso
 from backend.routes.admin_auth_routes import admin_auth_bp
 from backend.routes.admin_routes import admin_bp
 from backend.routes.public_routes import public_bp
-from backend.utils.security import hash_password
+from backend.utils.security import hash_password, verify_password
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,31 +28,82 @@ logger = logging.getLogger("micstorm.app")
 
 
 def _auto_init_database_and_admin() -> None:
-    """Create SQLite/Postgres tables automatically on startup and optionally seed env-configured admin."""
+    """Create SQLite/Postgres tables automatically and sync the single authorized admin account."""
     env = get_env()
     try:
         db = init_db()
-        if env["admin_default_email"] and env["admin_default_password"] and len(env["admin_default_password"]) >= 10:
-            existing = db.fetch_one(
-                "SELECT id FROM admin_users WHERE email = ?", (env["admin_default_email"],)
+        admin_email = env["admin_default_email"]
+        if not admin_email:
+            return
+
+        # Enforce single authorized admin: disable any other admin accounts in DB
+        db.execute(
+            "UPDATE admin_users SET is_active = 0 WHERE LOWER(email) != ?",
+            (admin_email,),
+        )
+
+        # Prefer pre-hashed bcrypt password from ADMIN_PASSWORD_HASH; otherwise hash ADMIN_DEFAULT_PASSWORD
+        pw_hash_env = env["admin_password_hash"]
+        pw_plain = env["admin_default_password"]
+        if pw_hash_env and pw_hash_env.startswith(("$2a$", "$2b$", "$2y$")):
+            desired_hash = pw_hash_env
+            hash_needs_sync = True
+        elif pw_plain and len(pw_plain) >= 8:
+            desired_hash = None
+            hash_needs_sync = True
+        else:
+            logger.warning(
+                "Admin email '%s' is set, but neither ADMIN_PASSWORD_HASH nor ADMIN_DEFAULT_PASSWORD (>= 8 chars) is configured.",
+                admin_email,
             )
-            if not existing:
-                now = utc_now_iso()
+            return
+
+        existing = db.fetch_one(
+            "SELECT id, password_hash FROM admin_users WHERE LOWER(email) = ?",
+            (admin_email,),
+        )
+        now = utc_now_iso()
+        if existing:
+            needs_update = False
+            final_hash = existing.get("password_hash") or ""
+            if pw_hash_env and desired_hash and final_hash != desired_hash:
+                final_hash = desired_hash
+                needs_update = True
+            elif not pw_hash_env and pw_plain and not verify_password(pw_plain, final_hash):
+                final_hash = hash_password(pw_plain)
+                needs_update = True
+            if needs_update:
                 db.execute(
                     """
-                    INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+                    UPDATE admin_users
+                    SET name = ?, password_hash = ?, role = 'super_admin', is_active = 1, updated_at = ?
+                    WHERE id = ?
                     """,
-                    (
-                        new_id(),
-                        env["admin_default_name"],
-                        env["admin_default_email"],
-                        hash_password(env["admin_default_password"]),
-                        now,
-                        now,
-                    ),
+                    (env["admin_default_name"], final_hash, now, existing["id"]),
                 )
-                logger.info("Seeded initial super_admin user '%s' from environment.", env["admin_default_email"])
+                logger.info("Synced bcrypt password hash for single authorized admin '%s'.", admin_email)
+            else:
+                db.execute(
+                    "UPDATE admin_users SET is_active = 1, role = 'super_admin' WHERE id = ?",
+                    (existing["id"],),
+                )
+        elif hash_needs_sync:
+            final_hash = desired_hash if desired_hash else hash_password(pw_plain)
+            db.execute(
+                """
+                INSERT INTO admin_users (id, name, email, password_hash, role, is_active, last_login_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'super_admin', 1, NULL, ?, ?)
+                """,
+                (
+                    new_id(),
+                    env["admin_default_name"],
+                    admin_email,
+                    final_hash,
+                    now,
+                    now,
+                ),
+            )
+            logger.info("Seeded single authorized super_admin '%s' from environment.", admin_email)
     except Exception as err:
         logger.warning("Database startup initialization warning: %s", err)
 
