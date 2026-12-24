@@ -419,6 +419,94 @@ class FlaskApiAndMongoIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/admin/logout").status_code, 200)
         self.assertEqual(self.client.get("/api/does-not-exist").status_code, 404)
 
+    def test_vercel_edge_cases_empty_env_and_blob_fallback(self):
+        import os
+        from unittest.mock import patch
+        from backend.config.settings import get_env
+
+        # 1. Empty string env vars (common in Vercel Dashboard) must NOT crash int() or invert bools
+        with patch.dict(
+            os.environ,
+            {
+                "PORT": "",
+                "SMTP_PORT": "",
+                "SMTP_SECURE": "",
+                "ALLOW_MONGODB_SCREENSHOT_FALLBACK": "",
+            },
+        ):
+            env = get_env()
+            self.assertEqual(env["port"], 5000)
+            self.assertEqual(env["smtp_port"], 465)
+            self.assertTrue(env["smtp_secure"])
+            self.assertTrue(env["allow_mongo_screenshot_fallback"])
+
+        # 2. Failed Vercel Blob upload + post-save email exception must STILL save & return 201
+        with patch.dict(os.environ, {"BLOB_READ_WRITE_TOKEN": "invalid-test-token"}):
+            with patch(
+                "backend.services.storage_service._upload_vercel_blob",
+                side_effect=RuntimeError("Simulated Vercel Blob 403"),
+            ):
+                with patch(
+                    "backend.routes.public_routes.send_registration_emails",
+                    side_effect=RuntimeError("Simulated SMTP crash"),
+                ):
+                    r = self.client.post(
+                        "/api/registrations",
+                        data=self._multipart_reg(
+                            {
+                                "teamName": "Resilience Team",
+                                "collegeName": "MIC College of Technology",
+                                "collegeCategory": "MIC College",
+                                "department": "CSE",
+                                "yearOfStudy": "3rd Year",
+                                "domain": "AI / ML",
+                                "teamLeader": {
+                                    "fullName": "Resilient User",
+                                    "email": "resilient@example.edu",
+                                    "mobile": "9876543210",
+                                },
+                                "hasSecondMember": False,
+                                "transactionId": "777666555441",
+                            }
+                        ),
+                        content_type="multipart/form-data",
+                    )
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
+        reg = r.get_json()["registration"]
+        self.created_reg_ids.append(reg["registrationId"])
+        self.assertEqual(reg["registrationFee"], 200)
+        self.assertEqual(reg["paymentStatus"], "Pending Verification")
+        self.assertEqual(reg["emailNotifications"]["organizer"], "Failed")
+
+        # 3. Verify non-standard image/jpg MIME is accepted when bytes are valid JPEG
+        jpeg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01"
+        r_jpg = self.client.post(
+            "/api/registrations",
+            data={
+                "payload": json.dumps(
+                    {
+                        "teamName": "Mobile JPG Team",
+                        "collegeName": "MIC College",
+                        "collegeCategory": "MIC College",
+                        "department": "IT",
+                        "yearOfStudy": "2nd Year",
+                        "domain": "Cybersecurity",
+                        "teamLeader": {
+                            "fullName": "Mobile User",
+                            "email": "mobile@example.edu",
+                            "mobile": "9876543211",
+                        },
+                        "hasSecondMember": False,
+                        "transactionId": "777666555442",
+                    }
+                ),
+                "screenshot": (io.BytesIO(jpeg_bytes), "receipt.jpg", "image/jpg"),
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r_jpg.status_code, 201, r_jpg.get_data(as_text=True))
+        self.created_reg_ids.append(r_jpg.get_json()["registration"]["registrationId"])
+
 
 if __name__ == "__main__":
     unittest.main()

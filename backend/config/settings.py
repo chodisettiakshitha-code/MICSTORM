@@ -46,9 +46,21 @@ DEFAULT_UPI_INSTRUCTIONS = (
 
 
 def _as_bool(value: str | None, default: bool = False) -> bool:
-    if value is None:
+    if value is None or str(value).strip() == "":
         return default
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _as_int(value: str | None, default: int) -> int:
+    if value is None:
+        return default
+    text = str(value).strip()
+    if not text:
+        return default
+    try:
+        return int(text)
+    except ValueError:
+        return default
 
 
 def get_env() -> dict:
@@ -73,8 +85,8 @@ def get_env() -> dict:
         "env_name": os.getenv("FLASK_ENV") or os.getenv("NODE_ENV") or "development",
         "is_production": IS_PRODUCTION,
         "is_vercel": bool(os.getenv("VERCEL")),
-        "port": int(os.getenv("PORT", "5000")),
-        "app_base_url": os.getenv("APP_BASE_URL", default_base).rstrip("/"),
+        "port": _as_int(os.getenv("PORT"), 5000),
+        "app_base_url": (os.getenv("APP_BASE_URL", "").strip() or default_base).rstrip("/"),
         "cors_origins": cors_origins,
         "mongodb_uri": os.getenv("MONGODB_URI", "").strip(),
         "mongodb_db_name": os.getenv("MONGODB_DB_NAME", "").strip(),
@@ -87,7 +99,7 @@ def get_env() -> dict:
         ),
         "email_provider": (os.getenv("EMAIL_PROVIDER", "smtp") or "smtp").strip().lower(),
         "smtp_host": os.getenv("SMTP_HOST", "").strip(),
-        "smtp_port": int(os.getenv("SMTP_PORT", "465")),
+        "smtp_port": _as_int(os.getenv("SMTP_PORT"), 465),
         "smtp_secure": _as_bool(os.getenv("SMTP_SECURE"), True),
         "smtp_user": os.getenv("SMTP_USER", "").strip(),
         "smtp_pass": os.getenv("SMTP_PASS", "").strip(),

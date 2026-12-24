@@ -1,5 +1,6 @@
 import logging
 import re
+import secrets
 from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
@@ -7,7 +8,7 @@ from flask_cors import CORS
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
-from backend.config.database import DatabaseError
+from backend.config.database import DatabaseError, reset_db_cache
 from backend.config.settings import ROOT_DIR, get_env, missing_production_secrets
 from backend.routes.admin_auth_routes import admin_auth_bp
 from backend.routes.admin_routes import admin_bp
@@ -126,13 +127,14 @@ def create_app() -> Flask:
 
     @app.errorhandler(PyMongoError)
     def handle_pymongo_error(err: PyMongoError):
-        logger.error("Unhandled MongoDB error: %s", err)
+        logger.error("Unhandled MongoDB error (%s): %s", type(err).__name__, err)
+        reset_db_cache()
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "DB_ERROR",
-                    "message": "A database error occurred. Please try again.",
+                    "message": "A database connection error occurred. Please try again in a moment.",
                 }
             ),
             503,
@@ -168,16 +170,19 @@ def create_app() -> Flask:
 
     @app.errorhandler(Exception)
     def handle_unexpected(err: Exception):
-        logger.exception("Unhandled server error: %s", err)
+        err_ref = secrets.token_hex(4).upper()
+        logger.exception("Unhandled server error [Ref:%s]: %s", err_ref, err)
+        err_type = type(err).__name__
         return (
             jsonify(
                 {
                     "success": False,
                     "code": "INTERNAL_ERROR",
+                    "errorRef": err_ref,
                     "message": (
-                        "An unexpected server error occurred. Please try again."
+                        f"Server error ({err_type}, Ref: {err_ref}). Check Vercel Runtime Logs for details."
                         if env["is_production"]
-                        else str(err)
+                        else f"{err_type}: {err} (Ref: {err_ref})"
                     ),
                 }
             ),

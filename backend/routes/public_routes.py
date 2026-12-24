@@ -302,6 +302,18 @@ def create_registration():
                 jsonify({"success": False, "code": s_err.code, "message": s_err.message}),
                 s_err.status_code,
             )
+        except Exception as store_err:
+            logger.exception("Unexpected screenshot storage error for %s: %s", registration_id, store_err)
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "code": "STORAGE_ERROR",
+                        "message": "Failed to save payment screenshot. Please try a smaller PNG/JPG image or contact the organizers.",
+                    }
+                ),
+                502,
+            )
 
     reg_status = (
         "Confirmed" if payment_check["status"] == "Verified" else "Pending Payment Verification"
@@ -397,15 +409,45 @@ def create_registration():
             ),
             409,
         )
+    except Exception as db_write_err:
+        # Clean up partial records so user can safely retry without hitting duplicate keys
+        if inserted_id is not None:
+            try:
+                db["registrations"].delete_one({"_id": inserted_id})
+            except Exception:
+                pass
+        if screenshot_meta.get("screenshotDocId"):
+            try:
+                db["payment_screenshots"].delete_one({"_id": screenshot_meta["screenshotDocId"]})
+            except Exception:
+                pass
+        logger.exception("Database write failed for %s: %s", registration_id, db_write_err)
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "code": "DB_WRITE_FAILED",
+                    "message": "Unable to save your registration and payment details to the database. Please try again in a moment.",
+                }
+            ),
+            503,
+        )
 
-    # 7. Trigger organizer + leader emails AFTER DB save (never loses registration on email failure)
-    email_results = send_registration_emails(
-        db=db,
-        registration=reg_doc,
-        verify_url=qr_bundle["verifyUrl"],
-        organizer_email_override=settings.get("organizerNotificationEmail")
-        or env["organizer_notification_email"],
-    )
+    # 7. Trigger organizer + leader emails AFTER DB save (never loses registration or crashes on email failure)
+    try:
+        email_results = send_registration_emails(
+            db=db,
+            registration=reg_doc,
+            verify_url=qr_bundle["verifyUrl"],
+            organizer_email_override=settings.get("organizerNotificationEmail")
+            or env["organizer_notification_email"],
+        )
+    except Exception as email_err:
+        logger.exception("Post-save email dispatch failed for %s: %s", registration_id, email_err)
+        email_results = {
+            "organizer": {"status": "Failed", "error": str(email_err)[:300]},
+            "leader": {"status": "Failed", "error": str(email_err)[:300]},
+        }
 
     txn = reg_doc["transactionId"]
     masked_txn = f"{'*' * max(0, len(txn) - 4)}{txn[-4:]}" if len(txn) > 4 else "****"

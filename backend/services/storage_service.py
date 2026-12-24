@@ -34,15 +34,35 @@ def _ext_for_mime(mime_type: str) -> str:
     return "jpg"
 
 
+def normalize_image_mime(mime_type: str, data: bytes | None = None) -> str:
+    """Normalize browser MIME quirks (e.g. image/jpg) and sniff magic bytes when generic."""
+    mt = (mime_type or "").split(";")[0].strip().lower()
+    if mt == "image/jpg":
+        return "image/jpeg"
+    if mt == "image/x-png":
+        return "image/png"
+    if mt in ALLOWED_IMAGE_MIME:
+        return mt
+    if data and len(data) >= 12:
+        if data[:4] == b"\x89PNG":
+            return "image/png"
+        if data[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+    return mt
+
+
 def validate_screenshot_bytes(data: bytes | None, mime_type: str, original_name: str = "") -> tuple[bool, str]:
     if not data:
         return False, "Payment screenshot upload is required."
-    if mime_type not in ALLOWED_IMAGE_MIME:
+    norm_mime = normalize_image_mime(mime_type, data)
+    if norm_mime not in ALLOWED_IMAGE_MIME:
         return False, "Invalid file type. Only PNG, JPG/JPEG, and WebP screenshots are allowed."
     if len(data) > MAX_SCREENSHOT_BYTES:
         mb = MAX_SCREENSHOT_BYTES // (1024 * 1024)
         return False, f"Payment screenshot exceeds maximum size of {mb} MB."
-    if not validate_image_magic_bytes(data, mime_type):
+    if not validate_image_magic_bytes(data, norm_mime):
         return False, "Uploaded file content does not match a valid PNG, JPEG, or WebP image."
     return True, ""
 
@@ -100,6 +120,39 @@ def _upload_cloudinary(data: bytes, mime_type: str, original_name: str, env: dic
     }
 
 
+def _store_in_mongodb(
+    db: Database,
+    data: bytes,
+    mime_type: str,
+    safe_name: str,
+    registration_id: str,
+    transaction_id: str,
+) -> dict:
+    now = utc_now()
+    doc = db["payment_screenshots"].insert_one(
+        {
+            "transactionId": transaction_id.upper(),
+            "registrationId": registration_id,
+            "mimeType": mime_type,
+            "sizeBytes": len(data),
+            "originalName": safe_name,
+            "data": Binary(data),
+            "createdAt": now,
+            "updatedAt": now,
+        }
+    )
+    doc_id = doc.inserted_id
+    return {
+        "storageProvider": "mongodb",
+        "url": f"/api/admin/screenshots/{doc_id}",
+        "publicId": str(doc_id),
+        "mimeType": mime_type,
+        "sizeBytes": len(data),
+        "originalName": safe_name,
+        "screenshotDocId": doc_id,
+    }
+
+
 def store_payment_screenshot(
     db: Database,
     data: bytes,
@@ -114,26 +167,34 @@ def store_payment_screenshot(
       1. Vercel Blob (BLOB_READ_WRITE_TOKEN)
       2. Cloudinary (CLOUDINARY_*)
       3. MongoDB payment_screenshots collection (served strictly behind admin auth)
+    If an external cloud upload fails and MongoDB fallback is enabled, falls back
+    gracefully so registration submission does NOT fail with HTTP 500.
     """
-    ok, msg = validate_screenshot_bytes(data, mime_type, original_name)
+    norm_mime = normalize_image_mime(mime_type, data)
+    ok, msg = validate_screenshot_bytes(data, norm_mime, original_name)
     if not ok:
         raise StorageError(msg, status_code=400, code="INVALID_SCREENSHOT")
 
     env = get_env()
-    ext = _ext_for_mime(mime_type)
+    ext = _ext_for_mime(norm_mime)
     safe_name = (original_name or "payment-proof")[:120]
     pathname = f"micstorm-2027/payments/{registration_id}-{secrets.token_hex(6)}.{ext}"
+    cloud_errors: list[str] = []
 
     # 1. Vercel Blob
     if env["blob_token"]:
-        res = _upload_vercel_blob(data, pathname, mime_type, env["blob_token"])
-        return {
-            **res,
-            "mimeType": mime_type,
-            "sizeBytes": len(data),
-            "originalName": safe_name,
-            "screenshotDocId": None,
-        }
+        try:
+            res = _upload_vercel_blob(data, pathname, norm_mime, env["blob_token"])
+            return {
+                **res,
+                "mimeType": norm_mime,
+                "sizeBytes": len(data),
+                "originalName": safe_name,
+                "screenshotDocId": None,
+            }
+        except Exception as blob_err:
+            logger.error("Vercel Blob screenshot upload failed: %s", blob_err)
+            cloud_errors.append(f"Vercel Blob: {blob_err}")
 
     # 2. Cloudinary
     if (
@@ -141,43 +202,38 @@ def store_payment_screenshot(
         and env["cloudinary_api_key"]
         and env["cloudinary_api_secret"]
     ):
-        res = _upload_cloudinary(data, mime_type, safe_name, env)
-        return {
-            **res,
-            "mimeType": mime_type,
-            "sizeBytes": len(data),
-            "originalName": safe_name,
-            "screenshotDocId": None,
-        }
+        try:
+            res = _upload_cloudinary(data, norm_mime, safe_name, env)
+            return {
+                **res,
+                "mimeType": norm_mime,
+                "sizeBytes": len(data),
+                "originalName": safe_name,
+                "screenshotDocId": None,
+            }
+        except Exception as cld_err:
+            logger.error("Cloudinary screenshot upload failed: %s", cld_err)
+            cloud_errors.append(f"Cloudinary: {cld_err}")
 
     # 3. Persistent MongoDB binary storage (never local filesystem; admin-auth gated)
     if env["allow_mongo_screenshot_fallback"]:
-        now = utc_now()
-        doc = db["payment_screenshots"].insert_one(
-            {
-                "transactionId": transaction_id.upper(),
-                "registrationId": registration_id,
-                "mimeType": mime_type,
-                "sizeBytes": len(data),
-                "originalName": safe_name,
-                "data": Binary(data),
-                "createdAt": now,
-                "updatedAt": now,
-            }
+        if cloud_errors:
+            logger.warning(
+                "Falling back to MongoDB screenshot storage for %s after cloud error(s): %s",
+                registration_id,
+                "; ".join(cloud_errors),
+            )
+        return _store_in_mongodb(db, data, norm_mime, safe_name, registration_id, transaction_id)
+
+    if cloud_errors:
+        raise StorageError(
+            "Unable to upload payment screenshot to cloud storage. Please try again or contact the organizers.",
+            status_code=502,
+            code="STORAGE_UPLOAD_FAILED",
         )
-        doc_id = doc.inserted_id
-        return {
-            "storageProvider": "mongodb",
-            "url": f"/api/admin/screenshots/{doc_id}",
-            "publicId": str(doc_id),
-            "mimeType": mime_type,
-            "sizeBytes": len(data),
-            "originalName": safe_name,
-            "screenshotDocId": doc_id,
-        }
 
     raise StorageError(
-        "Persistent screenshot cloud storage is not configured. Configure Vercel Blob or Cloudinary environment variables.",
+        "Persistent screenshot cloud storage is not configured. Configure Vercel Blob, Cloudinary, or enable ALLOW_MONGODB_SCREENSHOT_FALLBACK=true.",
         status_code=503,
         code="STORAGE_NOT_CONFIGURED",
     )
